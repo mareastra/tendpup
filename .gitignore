@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MPL-2.0
+# Quadletward build output (make build / make release)
+dist/
+# Local binary from `go build -o quadletward ./cmd/quadletward`
+/quadletward
+
+# Go binaries & test artifacts (compiled binaries never belong in git)
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.html
+
+# mise local overrides (personal toolchain/env tweaks)
+.mise.local.toml
+
+# Editors & OS
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local logs
+*.log

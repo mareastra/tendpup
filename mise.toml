@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MPL-2.0
+# Quadletward standalone tool pins. Local operator overrides belong in
+# .mise.local.toml (gitignored). This file only records versions;
+# build/test work goes through the Makefile / check.sh.
+[tools]
+# Minimum version from go.mod (go 1.22).
+go = "1.22"
+# Required by check.sh (sh -n + bash -n + shellcheck on
+# deploy/install.sh and deploy/install_test.sh).
+shellcheck = "latest"
+
+# Mirror the Makefile's build flags so mise/go invocations outside
+# make also stay CGO-free (static release builds).
+[env]
+CGO_ENABLED = "0"

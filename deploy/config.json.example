@@ -1,0 +1,4 @@
+{
+  "repo": "git@example.org:operator/workloads.git",
+  "root": "bundles"
+}

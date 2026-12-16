@@ -1,0 +1,10 @@
+[Unit]
+Description=Demo app (testdata fixture)
+
+[Container]
+Image=docker.io/library/nginx:1.27.0
+ContainerName=demo
+EnvironmentFile=./config/demo.env
+
+[Install]
+WantedBy=default.target

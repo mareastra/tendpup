@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MPL-2.0
+[Unit]
+Description=Run Quadletward sync every 5 minutes
+
+[Timer]
+OnBootSec=1m
+OnUnitActiveSec=5m
+Unit=quadletward.service
+
+[Install]
+WantedBy=timers.target
