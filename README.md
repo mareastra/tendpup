@@ -1,28 +1,36 @@
 # quadletward — keep rootless Podman Quadlets in sync with Git.
 
-quadletward reconciles one user's Podman containers from Git. It owns only `~/.config/containers/systemd/quadletward/`. The upstream repository is trusted deployment code: permission to merge into its default branch is permission to deploy as that user.
+Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up.
 
-## Download and install
+> **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. quadletward mirrors files into `~/.config/containers/systemd/quadletward/`; keep independently managed Quadlets outside that directory.
 
-Releases are Linux archives for amd64 and arm64, tagged with UTC calendar versions (`vYYYY.MM.DD.NN`, for example `v2026.12.15.01`). Download the archive and checksums for your architecture:
+## First sync
+
+### 1. Download and verify the Linux release
+
+Choose the archive for your machine: [amd64](https://github.com/zero-drift-ops/quadletward/releases/download/v2026.12.16.01/quadletward-v2026.12.16.01-linux-amd64.tar.gz) or [arm64](https://github.com/zero-drift-ops/quadletward/releases/download/v2026.12.16.01/quadletward-v2026.12.16.01-linux-arm64.tar.gz). Run the following as the workload user in an empty directory. Set `arch=arm64` for ARM Linux.
 
 ```sh
-VERSION=2026.12.15.01
-curl -LO "https://github.com/zero-drift-ops/quadletward/releases/download/v${VERSION}/quadletward-v${VERSION}-linux-amd64.tar.gz"
-curl -LO "https://github.com/zero-drift-ops/quadletward/releases/download/v${VERSION}/quadletward-v${VERSION}-linux-arm64.tar.gz"
-curl -LO "https://github.com/zero-drift-ops/quadletward/releases/download/v${VERSION}/SHA256SUMS"
-# Verify the archive for your architecture before extracting it.
-grep " quadletward-v${VERSION}-linux-amd64.tar.gz$" SHA256SUMS | sha256sum -c -
-tar -xzf "quadletward-v${VERSION}-linux-amd64.tar.gz"
-cd "quadletward-v${VERSION}-linux-amd64"
-./install.sh --no-start
+(
+  set -eu
+  tag=v2026.12.16.01
+  arch=amd64
+  dir="quadletward-$tag-linux-$arch"
+  base="https://github.com/zero-drift-ops/quadletward/releases/download/$tag"
+  curl -fLO "$base/$dir.tar.gz"
+  curl -fLO "$base/SHA256SUMS"
+  awk -v file="$dir.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c -
+  tar -xzf "$dir.tar.gz"
+  cd "$dir"
+  ./install.sh --no-start
+)
 ```
 
-Verify the archive digest before extracting it. The expected digest must come from a trusted source, such as the `SHA256SUMS` file downloaded from the release page over HTTPS or a digest published separately by the maintainers; a checksum served only by the same untrusted host as the archive does not establish authenticity. On ARM Linux, verify and extract the `arm64` archive instead. The archive contains the executable, systemd units, installer, example configuration and `LICENSE`.
+Get the expected digest from a trusted source, such as the project's release page. A checksum from the same untrusted mirror as the archive does not establish authenticity. On a fresh installation, `--no-start` leaves the timer disabled while you configure the first sync.
 
-## Configuration
+### 2. Point quadletward at your workloads
 
-Install the Linux release as the workload user with `./install.sh --no-start`. Set `~/.config/quadletward/config.json`:
+Set `~/.config/quadletward/config.json` to your repository and workload directory:
 
 ```json
 {
@@ -31,39 +39,62 @@ Install the Linux release as the workload user with `./install.sh --no-start`. S
 }
 ```
 
-`root` is relative to the Git repository (`.` means the whole repository). Git uses the user's SSH configuration. Provision the deploy key, known hosts, mounted data disk, Podman secrets and shared `.network` Quadlets separately. Keep provisioned Quadlets outside `quadletward/`, for example in `~/.config/containers/systemd/infra/`.
+`root` is relative to the repository; use `.` for the repository root. Git uses the workload user's SSH configuration. Provision the deploy key, known hosts, external mounts, Podman secrets and shared `.network` Quadlets separately.
 
-## Workloads
+### 3. Sync once, then enable the timer
 
-Each directory directly under `root` is one restart group. It must have at least one `.container`. Container service names must be unique across groups and must not collide with unmanaged services. Keep ordinary companion files in the group, for example:
-
+```sh
+quadletward sync && systemctl --user enable --now quadletward.timer
 ```
+
+The manual sync prints to the terminal. If it succeeds, the timer takes over. Read scheduled sync logs with `journalctl --user -u quadletward.service`.
+
+## Organize restart groups
+
+```text
 bundles/
-  README.md
-  proxy/
-    proxy.container
-    config/proxy.conf
-  app/
-    app.container
-    config/app.env
+├── README.md
+├── proxy/
+│   ├── proxy.container
+│   └── config/proxy.conf
+└── app/
+    ├── web.container
+    ├── worker.container
+    └── config/app.env
 ```
 
-Reference Git-managed files relative to the Quadlet (`Volume=./config/proxy.conf:/etc/proxy/proxy.conf:ro,Z` or `EnvironmentFile=./config/app.env`). Use absolute paths for external mounts. Never put secret values or persistent application data in the workload repo. Network, volume and other non-container Quadlets do not belong here.
+Changing `app/config/app.env` restarts both `web.service` and `worker.service`, even if their container definitions didn't change. A running `proxy.service` is unaffected.
 
-Use ordinary files, not symlinks or drop-in directories. Use direct `.container` filenames for service names rather than templates, aliases or custom service names. Moving a group does not give its containers a new namespace.
+- **Name services by filename.** Each group needs at least one `.container` directly inside it. Names must be unique across groups and must not collide with unmanaged services. Moving a container to another group does not change its service name. Templates, aliases and custom service names are unsupported.
+- **Keep companion files beside the containers that use them.** Reference them relative to the Quadlet, for example `EnvironmentFile=./config/app.env`. Use ordinary files rather than symlinks or drop-in directories. Use absolute paths for external mounts.
+- **Keep infrastructure and data separate.** Network, volume and other non-container Quadlets do not belong in restart groups. Keep secrets and persistent application data out of the workload repository.
 
-## Operation
+## Operate and recover
 
-Run `quadletward sync` once, then `systemctl --user enable --now quadletward.timer`. Scheduled syncs log to `journalctl --user -u quadletward.service`; manual syncs print to the terminal.
+A sync fetches the default branch and validates the layout before changing services. It stops removed containers, mirrors group files, reloads systemd when needed and starts desired containers that are stopped. It also repairs local file drift. Only a successful sync advances the recorded commit; a concurrent sync fails rather than queuing.
 
-Sync fetches the default branch, checks the desired layout, mirrors group files, stops removed containers, reloads systemd and restarts containers in changed groups. It repairs local drift and starts desired containers that were stopped manually. An unchanged, running container is not restarted. Only a successful sync advances the recorded commit. A concurrent sync fails rather than queuing. No health checks, automatic rollback, data deletion or Podman resource pruning.
+**A failed fetch or missing root is not a request to delete workloads.** To make an intentional change:
 
-A missing root or failed fetch does **not** mean “delete everything.” To retire an app, delete its whole group. To retire all apps, leave `bundles/README.md` so Git retains the empty-of-workloads root. For maintenance, stop the timer and let any current sync finish; start the timer again when done. Roll back workload changes with `git revert`.
+| Task | Action |
+| --- | --- |
+| Retire one workload | Delete its whole group from Git. |
+| Retire all workloads | Remove the groups but keep a tracked file such as `bundles/README.md` so Git retains the root. |
+| Pause for maintenance | Stop `quadletward.timer`, let any current sync finish, then start the timer when ready. |
+| Roll back a change | Run `git revert` in the workload repository, push the revert and sync again. |
+
+quadletward does not perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
 
 ## Development
 
-`make build` builds the CLI; `make test` runs the Go tests. `./check.sh` also checks formatting, vet and the release installer. `make release` builds Linux amd64 and arm64 archives. `VERSION` defaults to `git describe --tags --always --dirty`, or `dev` outside a Git repository.
+| Command | Purpose |
+| --- | --- |
+| `make build` | Build the CLI locally. |
+| `make test` | Run the Go tests. |
+| `./check.sh` | Run the installer tests, shell checks, formatting check, vet and Go tests. |
+| `make release` | Build Linux amd64 and arm64 archives and their checksums. |
+
+Local builds use `git describe --tags --always --dirty`, falling back to `dev` when Git cannot describe the source. Release tags use UTC calendar versions (`vYYYY.MM.DD.NN`), starting at `01` each day.
 
 ## License
 
-quadletward is licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE).
+[Mozilla Public License 2.0](LICENSE)
