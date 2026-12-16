@@ -110,7 +110,7 @@ func (e engine) sync(cfg config.Config) error {
 	reload := len(p.changed) != 0
 	for _, unit := range keys(all) {
 		if unit == "quadletward.service" {
-			return fmt.Errorf("%s is reserved for Quadletward", unit)
+			return fmt.Errorf("%s is reserved for quadletward", unit)
 		}
 		st, err := e.manager.inspect(unit)
 		if err != nil {

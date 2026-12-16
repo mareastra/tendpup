@@ -1,6 +1,6 @@
-# Quadletward — keep rootless Podman Quadlets in sync with Git.
+# quadletward — keep rootless Podman Quadlets in sync with Git.
 
-Quadletward reconciles one user's Podman containers from Git. It owns only `~/.config/containers/systemd/quadletward/`. The upstream repository is trusted deployment code: permission to merge into its default branch is permission to deploy as that user.
+quadletward reconciles one user's Podman containers from Git. It owns only `~/.config/containers/systemd/quadletward/`. The upstream repository is trusted deployment code: permission to merge into its default branch is permission to deploy as that user.
 
 ## Download and install
 
@@ -66,4 +66,4 @@ A missing root or failed fetch does **not** mean “delete everything.” To ret
 
 ## License
 
-Quadletward is licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE).
+quadletward is licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE).

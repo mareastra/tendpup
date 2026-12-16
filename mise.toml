@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
-# Quadletward standalone tool pins. Local operator overrides belong in
+# quadletward standalone tool pins. Local operator overrides belong in
 # .mise.local.toml (gitignored). This file only records versions;
 # build/test work goes through the Makefile / check.sh.
 [tools]

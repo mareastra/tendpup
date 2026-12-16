@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MPL-2.0
 [Unit]
-Description=Run Quadletward sync every 5 minutes
+Description=Run quadletward sync every 5 minutes
 
 [Timer]
 OnBootSec=1m

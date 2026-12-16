@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// Repo is the path to Quadletward's bare object store.
+// Repo is the path to quadletward's bare object store.
 type Repo string
 
 const success = "refs/quadletward/last-success"

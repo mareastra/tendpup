@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# Standalone Quadletward check: shell syntax/lint, vet, format, and tests.
+# Standalone quadletward check: shell syntax/lint, vet, format, and tests.
 # This is the full local gate; `make test` runs only `go test ./...`
 # (see README). Vet and tests are delegated to the Makefile
 # targets (single source) instead of being re-implemented here.
