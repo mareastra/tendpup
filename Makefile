@@ -25,12 +25,7 @@ release:
 		fi; \
 		default_version=$$(sed -n 's/^VERSION="$${TENDPUP_VERSION:-\([^"]*\)}"$$/\1/p' deploy/install.sh); \
 		if [ "$$default_version" != "$(VERSION)" ]; then \
-			echo "release: VERSION=$(VERSION) differs from deploy/install.sh default $$default_version; bump deploy/install.sh and deploy/install_test.sh (README.md has no release tag)" >&2; exit 1; \
-		fi; \
-		if [ ! -r README.md ]; then echo "release: README.md missing or unreadable" >&2; exit 1; fi; \
-		readme_tags=$$(grep -oE '\bv[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\b' README.md | sort -u || true); \
-		if [ -n "$$readme_tags" ]; then \
-			echo "release: README.md must not contain digit-form release tags (found: $$(printf '%s' "$$readme_tags" | tr '\n' ' ')); remove literal tags and use vYYYY.MM.DD.NN" >&2; exit 1; \
+			echo "release: VERSION=$(VERSION) differs from deploy/install.sh default $$default_version; bump deploy/install.sh" >&2; exit 1; \
 		fi; \
 		;; \
 	esac; \

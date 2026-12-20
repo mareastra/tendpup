@@ -42,6 +42,25 @@ jobs:
             echo "invalid release tag: $VERSION (not a real UTC calendar date)" >&2
             exit 1
           fi
+      - name: Validate install.sh pin matches tag
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          matches="$(grep -c '^VERSION="${TENDPUP_VERSION:-[^"]*}"$' deploy/install.sh || true)"
+          if [[ "$matches" != "1" ]]; then
+            echo "deploy/install.sh must contain exactly one default VERSION line (found $matches)" >&2
+            exit 1
+          fi
+          pin="$(sed -n 's/^VERSION="${TENDPUP_VERSION:-\([^"]*\)}"$/\1/p' deploy/install.sh)"
+          if [[ -z "$pin" ]] || [[ ! "$pin" =~ ^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}$ ]]; then
+            echo "invalid default VERSION in deploy/install.sh: '$pin' (expected vYYYY.MM.DD.NN)" >&2
+            exit 1
+          fi
+          if [[ "$pin" != "$VERSION" ]]; then
+            echo "release tag $VERSION differs from deploy/install.sh default $pin; bump deploy/install.sh" >&2
+            exit 1
+          fi
       - name: Build release archives
         env:
           VERSION: ${{ github.ref_name }}

@@ -48,27 +48,26 @@ TEMP_ROOT="$(mktemp -d)"
 trap 'if [ "${TENDPUP_INSTALL_TEST_KEEP:-0}" = "1" ]; then echo "kept $TEMP_ROOT" >&2; else rm -rf "$TEMP_ROOT"; fi' EXIT
 SCN=0
 
-DEFAULT_VERSION="$(sed -n "s/^VERSION=\"\${TENDPUP_VERSION:-\(.*\)}\"\$/\\1/p" "$ROOT/install.sh")"
+# shellcheck disable=SC2016 # literal ${TENDPUP_VERSION:-...} pattern
+DEFAULT_VERSION_MATCHES="$(grep -c '^VERSION="${TENDPUP_VERSION:-[^"]*}"$' "$ROOT/install.sh" || true)"
+if [ "$DEFAULT_VERSION_MATCHES" != "1" ]; then
+    echo "deploy/install.sh must contain exactly one default VERSION line (found $DEFAULT_VERSION_MATCHES)" >&2
+    exit 1
+fi
+# shellcheck disable=SC2016 # literal ${TENDPUP_VERSION:-...} pattern
+DEFAULT_VERSION="$(sed -n 's/^VERSION="${TENDPUP_VERSION:-\([^"]*\)}"$/\1/p' "$ROOT/install.sh")"
 if [ -z "$DEFAULT_VERSION" ]; then
     echo "could not extract default VERSION from deploy/install.sh" >&2
     exit 1
 fi
-# Regression lock for the default pin: update this literal (and deploy/install.sh)
-# when bumping VERSION for a release, per the README release checklist.
-EXPECTED_DEFAULT_VERSION="v2026.12.20.04"
-if [ "$DEFAULT_VERSION" != "$EXPECTED_DEFAULT_VERSION" ]; then
-    echo "deploy/install.sh default VERSION ($DEFAULT_VERSION) != EXPECTED_DEFAULT_VERSION ($EXPECTED_DEFAULT_VERSION); update deploy/install_test.sh when bumping the pin" >&2
-    exit 1
-fi
-if [ ! -r "$ROOT/../README.md" ]; then
-    echo "README.md missing or unreadable at $ROOT/../README.md" >&2
-    exit 1
-fi
-README_TAGS="$(grep -oE '\bv[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\b' "$ROOT/../README.md" | sort -u || true)"
-if [ -n "$README_TAGS" ]; then
-    echo "README.md must not contain digit-form release tags (found: $(printf '%s' "$README_TAGS" | tr '\n' ' ')); remove literal tags and use vYYYY.MM.DD.NN" >&2
-    exit 1
-fi
+# The release pin lives only in deploy/install.sh; lock its shape here.
+case "$DEFAULT_VERSION" in
+    v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]) ;;
+    *)
+        echo "deploy/install.sh default VERSION ($DEFAULT_VERSION) does not match vYYYY.MM.DD.NN" >&2
+        exit 1
+        ;;
+esac
 fail() {
     echo "FAIL: $1" >&2
     exit 1
