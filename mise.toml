@@ -3,8 +3,8 @@
 # .mise.local.toml (gitignored). This file only records versions;
 # build/test work goes through the Makefile / check.sh.
 [tools]
-# Minimum version from go.mod (go 1.22).
-go = "1.22"
+# Minimum version from go.mod (go 1.27.5).
+go = "1.27.5"
 # Required by check.sh (sh -n + bash -n + shellcheck on
 # deploy/install.sh and deploy/install_test.sh).
 shellcheck = "latest"
