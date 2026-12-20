@@ -269,3 +269,132 @@ func TestCollisionsAndLock(t *testing.T) {
 		t.Fatalf("rejected sync created destination: %v", err)
 	}
 }
+
+func TestPerGroupFailureRetriesOnlyFailedGroup(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "alpha/a.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "beta/b.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "alpha/data"), "1")
+	write(t, filepath.Join(root, "beta/data"), "1")
+	s.commit()
+	s.sync("daemon-reload", "start a.service", "start b.service")
+	write(t, filepath.Join(root, "alpha/data"), "2")
+	write(t, filepath.Join(root, "beta/data"), "2")
+	s.commit()
+	s.m.fail = "restart b.service"
+	s.m.actions = nil
+	if err := s.e.sync(s.c); err == nil {
+		t.Fatal("failed restart reported success")
+	}
+	s.m.fail = ""
+	s.sync("daemon-reload", "restart b.service")
+	s.sync()
+}
+
+func TestDriftRestartFailureRetried(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "alpha/a.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "alpha/data"), "1")
+	s.commit()
+	s.sync("daemon-reload", "start a.service")
+	write(t, filepath.Join(s.e.owned, "alpha/data"), "drift")
+	s.m.fail = "restart a.service"
+	s.m.actions = nil
+	if err := s.e.sync(s.c); err == nil {
+		t.Fatal("failed drift restart reported success")
+	}
+	s.m.fail = ""
+	s.sync("daemon-reload", "restart a.service")
+	s.sync()
+}
+
+func TestUnreachableLastSuccessSelfHeals(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "alpha/a.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "beta/b.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "alpha/data"), "1")
+	write(t, filepath.Join(root, "beta/data"), "1")
+	s.commit()
+	s.sync("daemon-reload", "start a.service", "start b.service")
+	write(t, filepath.Join(root, "alpha/data"), "2")
+	s.commit()
+	ref := filepath.Join(s.e.state, "repo.git", "refs", "quadletward", "last-success")
+	if err := os.MkdirAll(filepath.Dir(ref), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ref, []byte(strings.Repeat("0", 40)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	s.e.log = &log
+	s.sync("daemon-reload", "restart a.service", "restart b.service")
+	if !strings.Contains(log.String(), "unreachable") {
+		t.Fatalf("missing unreachable warning: %q", log.String())
+	}
+	head, err := exec.Command("git", "-C", s.c.Repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := git.Repo(filepath.Join(s.e.state, "repo.git"))
+	if last, err := r.LastSuccess(); err != nil || last != strings.TrimSpace(string(head)) {
+		t.Fatalf("last-success not healed: %q %v", last, err)
+	}
+	s.sync()
+}
+
+func TestUnreachableGroupStateRedeploysGroup(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "alpha/a.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "beta/b.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "alpha/data"), "1")
+	write(t, filepath.Join(root, "beta/data"), "1")
+	s.commit()
+	s.sync("daemon-reload", "start a.service", "start b.service")
+	statePath := filepath.Join(s.e.state, "groups.json")
+	st, _, err := loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Groups["alpha"] = strings.Repeat("1", 40)
+	if err := saveState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	s.e.log = &log
+	s.sync("daemon-reload", "restart a.service")
+	if !strings.Contains(log.String(), "unreachable") {
+		t.Fatalf("missing unreachable warning: %q", log.String())
+	}
+	s.sync()
+}
+
+func TestMalformedGroupStateSelfHeals(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "alpha/a.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "beta/b.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "alpha/data"), "1")
+	write(t, filepath.Join(root, "beta/data"), "1")
+	s.commit()
+	s.sync("daemon-reload", "start a.service", "start b.service")
+	statePath := filepath.Join(s.e.state, "groups.json")
+	st, _, err := loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Groups["alpha"] = "not-a-hash"
+	if err := saveState(statePath, st); err != nil {
+		t.Fatal(err)
+	}
+	var log strings.Builder
+	s.e.log = &log
+	s.sync("daemon-reload", "restart a.service")
+	if !strings.Contains(log.String(), "unreachable") {
+		t.Fatalf("missing unreachable warning: %q", log.String())
+	}
+	s.sync()
+}

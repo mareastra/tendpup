@@ -64,6 +64,24 @@ func (e engine) sync(cfg config.Config) error {
 	}
 	defer f.Close()
 	repo := git.Repo(filepath.Join(e.state, "repo.git"))
+	last, err := repo.LastSuccess()
+	if err != nil {
+		return err
+	}
+	lastReachable := false
+	if last != "" {
+		lastReachable, err = repo.ObjectExists(last, "commit")
+		if err != nil {
+			return err
+		}
+		if !lastReachable {
+			// A dangling last-success ref makes git fetch fail. Clear it now;
+			// last still carries the bad ID for the self-heal below.
+			if err := repo.ClearSuccess(); err != nil {
+				return err
+			}
+		}
+	}
 	commit, err := repo.Fetch(cfg.Repo)
 	if err != nil {
 		return err
@@ -76,23 +94,58 @@ func (e engine) sync(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	last, err := repo.LastSuccess()
+	statePath := filepath.Join(e.state, "groups.json")
+	st, stateExists, err := loadState(statePath)
 	if err != nil {
 		return err
 	}
 	var previous []git.Entry
-	switch {
-	case last == commit:
-		previous = entries
-	case last != "":
-		// A changed config may select a root that didn't exist in the old
-		// commit. Treat it as a first deployment: restart every group.
-		previous, err = repo.Entries(last, cfg.Root)
-		if err != nil && !errors.Is(err, git.ErrRoot) {
-			return err
+	rootMissing := false
+	if last != "" {
+		if !lastReachable {
+			fmt.Fprintf(e.log, "warning: recorded last-success commit %.12s is unreachable; redeploying desired state\n", last)
+			if st.InvalidLast != last {
+				st.Groups = map[string]string{}
+				st.InvalidLast = last
+				stateExists = true
+			}
+		} else {
+			st.InvalidLast = ""
+			if last == commit {
+				previous = entries
+			} else {
+				// A changed config may select a root that didn't exist in the old
+				// commit. Treat it as a first deployment: restart every group.
+				previous, err = repo.Entries(last, cfg.Root)
+				if err != nil && !errors.Is(err, git.ErrRoot) {
+					return err
+				}
+				rootMissing = errors.Is(err, git.ErrRoot)
+			}
 		}
 	}
-	p, err := compare(e.owned, want, previous)
+	applied := st.Groups
+	if applied == nil {
+		applied = map[string]string{}
+	}
+	if !stateExists || rootMissing {
+		applied = groupIDs(previous)
+	}
+	st.Groups = applied
+	for group, tree := range st.malformed {
+		fmt.Fprintf(e.log, "warning: recorded state for group %q points at unreachable commit/tree %.12s; redeploying desired state\n", group, tree)
+	}
+	for group, tree := range applied {
+		ok, err := repo.ObjectExists(tree, "tree")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			fmt.Fprintf(e.log, "warning: recorded state for group %q points at unreachable commit/tree %.12s; redeploying desired state\n", group, tree)
+			delete(applied, group)
+		}
+	}
+	p, err := compare(e.owned, want, previous, applied)
 	if err != nil {
 		return err
 	}
@@ -128,9 +181,22 @@ func (e engine) sync(cfg config.Config) error {
 	for _, group := range keys(p.changed) {
 		fmt.Fprintf(e.log, "changed %q\n", group)
 	}
+	// A changed group is not recorded as successful again until all of its
+	// units have been started or restarted.
+	for _, group := range keys(p.changed) {
+		if _, ok := want.groups[group]; ok {
+			delete(applied, group)
+		}
+	}
+	if err := saveState(statePath, st); err != nil {
+		return err
+	}
 	for _, unit := range keys(all) {
 		if _, keep := want.units[unit]; !keep && live[unit].source != "" {
 			if err := e.action("stop", unit); err != nil {
+				if serr := saveState(statePath, st); serr != nil {
+					return fmt.Errorf("%w (also saving state: %v)", err, serr)
+				}
 				return err
 			}
 		}
@@ -155,22 +221,48 @@ func (e engine) sync(cfg config.Config) error {
 			live[unit] = st
 		}
 	}
+	for group := range applied {
+		if _, ok := want.groups[group]; !ok {
+			delete(applied, group)
+		}
+	}
+	groupUnits := map[string]int{}
+	for _, path := range want.units {
+		groupUnits[groupOf(path)]++
+	}
 	for _, unit := range keys(want.units) {
+		group := groupOf(want.units[unit])
 		verb := "start"
 		if live[unit].active {
-			if !p.changed[groupOf(want.units[unit])] {
+			if !p.changed[group] {
+				groupUnits[group]--
+				if groupUnits[group] == 0 {
+					applied[group] = want.groups[group]
+				}
 				continue
 			}
 			verb = "restart"
 		}
 		if err := e.action(verb, unit); err != nil {
+			if serr := saveState(statePath, st); serr != nil {
+				return fmt.Errorf("%w (also saving state: %v)", err, serr)
+			}
 			return err
+		}
+		groupUnits[group]--
+		if groupUnits[group] == 0 {
+			applied[group] = want.groups[group]
 		}
 	}
 	if commit != last {
 		if err := repo.RecordSuccess(commit); err != nil {
+			_ = saveState(statePath, st)
 			return err
 		}
+	}
+	st.InvalidLast = ""
+	if err := saveState(statePath, st); err != nil {
+		return err
 	}
 	fmt.Fprintf(e.log, "sync ok commit=%.12s changed=%d\n", commit, len(p.changed))
 	return nil

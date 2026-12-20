@@ -146,23 +146,29 @@ type plan struct {
 	units   map[string]bool // names found on disk or at the previous commit
 }
 
-func compare(root string, want *snapshot, previous []git.Entry) (*plan, error) {
-	p := &plan{changed: map[string]bool{}, units: map[string]bool{}}
-	old := map[string]string{}
-	for _, e := range previous {
+func groupIDs(entries []git.Entry) map[string]string {
+	out := map[string]string{}
+	for _, e := range entries {
 		if groupOf(e.Path) == e.Path && e.Mode == "040000" {
-			old[e.Path] = e.ID
+			out[e.Path] = e.ID
 		}
+	}
+	return out
+}
+
+func compare(root string, want *snapshot, previous []git.Entry, applied map[string]string) (*plan, error) {
+	p := &plan{changed: map[string]bool{}, units: map[string]bool{}}
+	for _, e := range previous {
 		if filepath.Ext(e.Path) == ".container" && filepath.Dir(e.Path) == groupOf(e.Path) && e.Mode != "040000" {
 			p.units[serviceFor(e.Path)] = true
 		}
 	}
 	for group, id := range want.groups {
-		if old[group] != id {
+		if applied[group] != id {
 			p.changed[group] = true
 		}
 	}
-	for group := range old {
+	for group := range applied {
 		if _, ok := want.groups[group]; !ok {
 			p.changed[group] = true
 		}

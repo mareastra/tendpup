@@ -43,3 +43,29 @@ func TestFetchRemoteHEAD(t *testing.T) {
 		t.Fatalf("fetch advanced deployment baseline: %s %v", last, err)
 	}
 }
+
+func TestObjectExists(t *testing.T) {
+	src := t.TempDir()
+	must(t, src, "init", "-b", "main")
+	must(t, src, "commit", "--allow-empty", "-m", "first")
+	r := Repo(filepath.Join(t.TempDir(), "cache"))
+	commit, err := r.Fetch(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.ObjectExists(commit, "commit"); err != nil || !ok {
+		t.Fatalf("existing commit: %v %v", ok, err)
+	}
+	if ok, err := r.ObjectExists(strings.Repeat("0", 40), "commit"); err != nil || ok {
+		t.Fatalf("missing commit: %v %v", ok, err)
+	}
+	if ok, err := r.ObjectExists("not-a-hash", "commit"); err != nil || ok {
+		t.Fatalf("malformed commit: %v %v", ok, err)
+	}
+	if _, err := (Repo(filepath.Join(t.TempDir(), "missing"))).ObjectExists(strings.Repeat("0", 40), "commit"); err == nil {
+		t.Fatal("unrelated Git error was swallowed")
+	}
+	if _, err := (Repo(filepath.Join(t.TempDir(), "missing"))).ObjectExists("not-a-hash", "commit"); err == nil {
+		t.Fatal("malformed ID hid missing repo")
+	}
+}

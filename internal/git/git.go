@@ -4,6 +4,7 @@ package git
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -48,12 +49,30 @@ func (r Repo) Fetch(remote string) (string, error) {
 }
 
 func (r Repo) LastSuccess() (string, error) {
-	// for-each-ref succeeds with no output when the ref doesn't exist.
-	out, err := r.git("for-each-ref", "--format=%(objectname)", success)
+	if _, err := os.Stat(string(r)); errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	// rev-parse reports the recorded object ID even for a dangling ref (unlike
+	// for-each-ref, which ignores broken refs), so callers can repair it. A
+	// missing ref exits 1.
+	out, err := r.git("rev-parse", "--verify", "--quiet", success)
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", nil
+		}
 		return "", fmt.Errorf("read last-successful commit: %w", err)
 	}
 	return strings.TrimSpace(string(out)), nil
+}
+
+func (r Repo) ClearSuccess() error {
+	if _, err := r.git("update-ref", "-d", success); err != nil {
+		return fmt.Errorf("clear last-successful commit: %w", err)
+	}
+	return nil
 }
 
 func (r Repo) RecordSuccess(commit string) error {
@@ -62,6 +81,40 @@ func (r Repo) RecordSuccess(commit string) error {
 		return fmt.Errorf("record last-successful commit: %w", err)
 	}
 	return nil
+}
+
+// ValidObjectID reports whether id is a 40- or 64-character hex object ID.
+func ValidObjectID(id string) bool {
+	if len(id) != 40 && len(id) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+// ObjectExists reports whether id resolves to an object of kind. A missing or
+// invalid object is not an error; other Git failures are returned.
+func (r Repo) ObjectExists(id, kind string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	if !ValidObjectID(id) {
+		// Still fail on an unusable repository rather than hiding it as a
+		// malformed recorded ID.
+		if _, err := r.git("rev-parse", "--git-dir"); err != nil {
+			return false, fmt.Errorf("check %s %.12s: %w", kind, id, err)
+		}
+		return false, nil
+	}
+	out, err := r.git("rev-parse", "--verify", "--quiet", "--end-of-options", id+"^{"+kind+"}")
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("check %s %.12s: %w", kind, id, err)
+	}
+	return strings.TrimSpace(string(out)) != "", nil
 }
 
 type Entry struct {
