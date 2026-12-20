@@ -1,6 +1,6 @@
 # quadletward — keep rootless Podman Quadlets in sync with Git.
 
-Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up.
+Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up. It is primarily for people running a single server who want to deploy and manage Podman Quadlets on it, not Kubernetes clusters or large fleets.
 
 > **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. quadletward mirrors files into `~/.config/containers/systemd/quadletward/`; keep independently managed Quadlets outside that directory. A fixed preflight denylist rejects container options that would allow host-root escalation (privileged mode, host namespaces, dangerous capabilities/devices/security options, and bind mounts of sensitive host paths such as `/`), but it is not a sandbox and does not limit code running as the workload user.
 
@@ -14,12 +14,12 @@ Run as the workload user:
 curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | sh
 ```
 
-The installer downloads the pinned Linux release for your architecture (`v2026.12.20.01` by default; bumped per release), verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. On a fresh installation, the timer is stopped and disabled, and the installer prints the enable sequence while you configure the first sync. Re-running the same command updates quadletward and preserves the timer's prior active or paused state. Fresh installs no longer enable the timer automatically, and the former `--no-start` opt-out flag has been removed: passing it now fails as an unknown argument.
+The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. On a fresh installation, the timer is stopped and disabled, and the installer prints the enable sequence while you configure the first sync. Re-running the same command updates quadletward and preserves the timer's prior active or paused state. Fresh installs no longer enable the timer automatically, and the former `--no-start` opt-out flag has been removed: passing it now fails as an unknown argument.
 
-Pin a specific release by passing `QUADLETWARD_VERSION` to the `sh` side of the pipe:
+Pin a specific release by passing `QUADLETWARD_VERSION` to the `sh` side of the pipe; replace `vYYYY.MM.DD.NN` with the release tag you want:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | QUADLETWARD_VERSION=v2026.12.20.01 sh
+curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | QUADLETWARD_VERSION=vYYYY.MM.DD.NN sh
 ```
 
 To inspect the installer before running it, download it to a file first:
@@ -34,12 +34,13 @@ Piping the script, or running the downloaded `install.sh` in an empty directory,
 
 ### Manual install / verify before running
 
-Download and verify the Linux release archive yourself. Choose the [amd64](https://github.com/zero-drift-ops/quadletward/releases/download/v2026.12.20.01/quadletward-v2026.12.20.01-linux-amd64.tar.gz) or [arm64](https://github.com/zero-drift-ops/quadletward/releases/download/v2026.12.20.01/quadletward-v2026.12.20.01-linux-arm64.tar.gz) archive. Run the following as the workload user in an empty directory. Set `arch=arm64` for ARM Linux.
+Download and verify the Linux release archive yourself from the [releases page](https://github.com/zero-drift-ops/quadletward/releases). Choose the `amd64` or `arm64` archive for the release tag you want. Run the following as the workload user in an empty directory, replacing `vYYYY.MM.DD.NN` with that tag. Set `arch=arm64` for ARM Linux.
 
 ```sh
 (
   set -eu
-  tag=v2026.12.20.01
+  # Replace vYYYY.MM.DD.NN with the release tag you want.
+  tag=vYYYY.MM.DD.NN
   arch=amd64
   dir="quadletward-$tag-linux-$arch"
   base="https://github.com/zero-drift-ops/quadletward/releases/download/$tag"
@@ -48,6 +49,7 @@ Download and verify the Linux release archive yourself. Choose the [amd64](https
   awk -v file="$dir.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c -
   tar -xzf "$dir.tar.gz"
   cd "$dir"
+  # Inspect before running: less ./install.sh
   ./install.sh
 )
 ```
@@ -121,7 +123,7 @@ quadletward does not sandbox the workload repository beyond that fixed host-root
 
 Local builds use `git describe --tags --always --dirty`, falling back to `dev` when Git cannot describe the source. Release tags use UTC calendar versions (`vYYYY.MM.DD.NN`), starting at `01` each day.
 
-Release checklist: bump the default `VERSION` in `deploy/install.sh`, the `EXPECTED_DEFAULT_VERSION` literal in `deploy/install_test.sh`, and the tag mentions in this README, then tag and push the release. `make release VERSION=vYYYY.MM.DD.NN` refuses to build when the tag differs from the installer default or the README release tags.
+Release checklist: bump the default `VERSION` in `deploy/install.sh` and the `EXPECTED_DEFAULT_VERSION` regression lock in `deploy/install_test.sh`, then tag and push the release. This README intentionally contains no current release tag. `make release VERSION=vYYYY.MM.DD.NN` refuses to build when the tag differs from the installer default or when `README.md` contains a digit-form release tag.
 
 ## License
 

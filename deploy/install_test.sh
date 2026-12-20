@@ -46,16 +46,20 @@ if [ -z "$DEFAULT_VERSION" ]; then
     echo "could not extract default VERSION from deploy/install.sh" >&2
     exit 1
 fi
-# Guard against a drifted pin: update this literal (and README tags) when
-# bumping VERSION for a release, per the README release checklist.
+# Regression lock for the default pin: update this literal (and deploy/install.sh)
+# when bumping VERSION for a release, per the README release checklist.
 EXPECTED_DEFAULT_VERSION="v2026.12.20.01"
 if [ "$DEFAULT_VERSION" != "$EXPECTED_DEFAULT_VERSION" ]; then
     echo "deploy/install.sh default VERSION ($DEFAULT_VERSION) != EXPECTED_DEFAULT_VERSION ($EXPECTED_DEFAULT_VERSION); update deploy/install_test.sh when bumping the pin" >&2
     exit 1
 fi
-README_TAGS="$(grep -oE '\bv[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\b' "$ROOT/../README.md" | sort -u)"
-if [ "$README_TAGS" != "$DEFAULT_VERSION" ]; then
-    echo "README.md release tags ($README_TAGS) != deploy/install.sh default VERSION ($DEFAULT_VERSION); bump README tag mentions" >&2
+if [ ! -r "$ROOT/../README.md" ]; then
+    echo "README.md missing or unreadable at $ROOT/../README.md" >&2
+    exit 1
+fi
+README_TAGS="$(grep -oE '\bv[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\b' "$ROOT/../README.md" | sort -u || true)"
+if [ -n "$README_TAGS" ]; then
+    echo "README.md must not contain digit-form release tags (found: $(printf '%s' "$README_TAGS" | tr '\n' ' ')); remove literal tags and use vYYYY.MM.DD.NN" >&2
     exit 1
 fi
 fail() {
