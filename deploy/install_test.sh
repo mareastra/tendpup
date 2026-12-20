@@ -55,7 +55,7 @@ if [ -z "$DEFAULT_VERSION" ]; then
 fi
 # Regression lock for the default pin: update this literal (and deploy/install.sh)
 # when bumping VERSION for a release, per the README release checklist.
-EXPECTED_DEFAULT_VERSION="v2026.12.20.03"
+EXPECTED_DEFAULT_VERSION="v2026.12.20.04"
 if [ "$DEFAULT_VERSION" != "$EXPECTED_DEFAULT_VERSION" ]; then
     echo "deploy/install.sh default VERSION ($DEFAULT_VERSION) != EXPECTED_DEFAULT_VERSION ($EXPECTED_DEFAULT_VERSION); update deploy/install_test.sh when bumping the pin" >&2
     exit 1

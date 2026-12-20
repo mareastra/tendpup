@@ -49,7 +49,7 @@
 #     file on the same filesystem), never by writing in place.
 set -eu
 
-VERSION="${TENDPUP_VERSION:-v2026.12.20.03}"
+VERSION="${TENDPUP_VERSION:-v2026.12.20.04}"
 
 # Single systemctl --user entry point (preserves argv exactly).
 sys() {

@@ -66,7 +66,11 @@ func (systemd) inspect(unit string) (status, error) {
 			props[k] = v
 		}
 	}
-	if props["LoadState"] == "not-found" && props["ActiveState"] == "inactive" {
+	// A fresh mirror has no generated units yet, and deleting legacy Quadlet
+	// sources can leave a stale ActiveState behind. systemctl show exits
+	// nonzero for not-found units, so tolerate a missing fragment before the
+	// error check, but keep rejecting an inconsistent not-found with a path.
+	if props["LoadState"] == "not-found" && props["FragmentPath"] == "" {
 		return status{}, nil
 	}
 	if err != nil {
