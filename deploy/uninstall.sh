@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # tendpup uninstall.sh — remove tendpup and any legacy quadletward install.
-# By default configuration and state directories are kept; --purge removes them.
+# By default configuration and state directories are kept and Next steps are
+# printed with rm -rf commands for existing directories; --purge removes them.
 # Idempotent: absent files are ignored and exit status is 0.
 #
 # Usage:
@@ -16,7 +17,7 @@ PURGE=0
 usage() {
     echo "usage: ./uninstall.sh [--yes] [--purge]"
     echo "  --yes    do not prompt for confirmation (required when stdin is not a tty)"
-    echo "  --purge  also remove ~/.config and ~/.local/state for tendpup and quadletward"
+    echo "  --purge  also remove ~/.config and ~/.local/state for tendpup and quadletward (default keeps them and prints next steps)"
 }
 
 for arg in "$@"; do
@@ -121,6 +122,7 @@ if [ "$PURGE" = "1" ]; then
     remove_dir "$HOME/.config/quadletward"
     remove_dir "$HOME/.local/state/tendpup"
     remove_dir "$HOME/.local/state/quadletward"
+    echo "uninstall.sh: configuration and state removed (--purge)"
 else
     echo "uninstall.sh: configuration and state preserved (use --purge to remove):"
     for path in "$HOME/.config/tendpup" "$HOME/.config/quadletward" \
@@ -131,4 +133,16 @@ else
             echo "  (absent) $path"
         fi
     done
+    echo "Next steps (optional, to remove preserved configuration and state):"
+    FOUND_PRESERVED=0
+    for path in "$HOME/.config/tendpup" "$HOME/.config/quadletward" \
+        "$HOME/.local/state/tendpup" "$HOME/.local/state/quadletward"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            echo "  rm -rf $path"
+            FOUND_PRESERVED=1
+        fi
+    done
+    if [ "$FOUND_PRESERVED" = "0" ]; then
+        echo "  (nothing to remove; configuration and state directories are absent)"
+    fi
 fi

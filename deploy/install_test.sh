@@ -6,9 +6,11 @@
 # and a fake `tendpup` binary, so no real systemd/user manager is
 # touched.
 # Cases from the SCENARIOS table below (id, banner, scenario function):
-#   A. Fresh install, timer previously inactive  -> binary+units installed, timer stopped+disabled, instructions printed.
-#   B. Update, timer previously active           -> timer restored active (enable --now).
-#   C. Update, timer previously paused/inactive  -> timer left paused (no enable --now).
+#   A. Fresh install, timer previously inactive  -> binary+units installed, timer stopped+disabled, Next steps printed.
+#   A2. Fresh install --enable                     -> timer enabled+started, config/sync Next steps printed.
+#   B. Update, timer previously active (default)   -> timer stopped+disabled, Next steps printed.
+#   B2. Update, timer previously active --enable   -> timer enabled+started.
+#   C. Update, timer previously paused/inactive    -> timer stopped+disabled, optional Next steps printed.
 #   D. Post-stop failure (daemon-reload fails)   -> previous binary+units restored, timer prior state restored.
 #   E. Staged binary fails `version`             -> nothing replaced, timer never stopped.
 #   F. Unsupported arch / SHA mismatch           -> nothing replaced, timer never stopped.
@@ -20,7 +22,8 @@
 #   D3. Fresh-install post-stop failure          -> new files removed, timer stopped+disabled.
 #   D4. Fresh-install stale-active post-stop failure -> new files removed, timer stopped+disabled (not started).
 #   L. Bootstrap fresh install via `sh -s`       -> downloads default archive+manifest, installs, timer not enabled, instructions printed, temp cleaned.
-#   M. Bootstrap update with TENDPUP_VERSION + aarch64 -> override arm64 URLs, args pass through, prior active timer preserved.
+#   M. Bootstrap update with TENDPUP_VERSION + aarch64 (default) -> override arm64 URLs, args pass through, timer stopped+disabled, Next steps, temp cleaned.
+#   M2. Bootstrap --enable passthrough            -> enable --now logged, timer active, temp cleaned.
 #   N. Bootstrap checksum mismatch                -> refuses, old binary preserved, timer untouched, temp cleaned.
 #   O. Bootstrap as root                          -> refuses before any download.
 #   P. Bootstrap --help/unknown arg/invalid version -> exits before any download.
@@ -29,9 +32,10 @@
 #   S. Bootstrap curl failure                       -> refuses, old install preserved, temp cleaned.
 #   T. Local install via `sh install.sh`            -> installs without downloading.
 #   U. `sh ./install.sh` in empty dir               -> bootstraps pinned release.
-#   W. Legacy quadletward active install + fresh tendpup bootstrap -> legacy stopped/removed, config preserved, tendpup timer stopped.
-#   X. Legacy quadletward active + tendpup daemon-reload failure -> rollback restores legacy timer active, legacy files intact, tendpup removed.
-#   Y. Legacy quadletward service will not stop (active) -> drain check refuses, tendpup not installed, legacy files/timer preserved.
+#   W. Legacy quadletward active install + fresh tendpup bootstrap (default) -> legacy untouched (timer still active), config/state preserved, Next steps printed, tendpup timer stopped.
+#   W2. Legacy quadletward active install + --remove-legacy -> legacy removed, config/state preserved, tendpup timer stopped.
+#   X. Legacy quadletward active + --remove-legacy + tendpup daemon-reload failure -> rollback restores legacy timer active, legacy files intact, tendpup removed.
+#   Y. Legacy quadletward service will not stop (active) with --remove-legacy -> drain check refuses, tendpup not installed, legacy files/timer preserved.
 # Exit non-zero on the first failed assertion. One temp root holds a
 # per-scenario subdir; an EXIT trap removes it (set
 # TENDPUP_INSTALL_TEST_KEEP=1 to preserve it for inspection).
@@ -51,7 +55,7 @@ if [ -z "$DEFAULT_VERSION" ]; then
 fi
 # Regression lock for the default pin: update this literal (and deploy/install.sh)
 # when bumping VERSION for a release, per the README release checklist.
-EXPECTED_DEFAULT_VERSION="v2026.12.20.02"
+EXPECTED_DEFAULT_VERSION="v2026.12.20.03"
 if [ "$DEFAULT_VERSION" != "$EXPECTED_DEFAULT_VERSION" ]; then
     echo "deploy/install.sh default VERSION ($DEFAULT_VERSION) != EXPECTED_DEFAULT_VERSION ($EXPECTED_DEFAULT_VERSION); update deploy/install_test.sh when bumping the pin" >&2
     exit 1
@@ -289,27 +293,61 @@ scenario_A() {
     assert_not_contains "$LOG" "enable --now tendpup.timer" "A: timer must not be enabled"
     assert_not_contains "$LOG" "systemctl --user enable" "A: timer must not be enabled"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "A: timer should be inactive"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "A: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "config.json.example" || fail "A: config guidance missing (output: $OUT)"
     printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "A: enable instructions missing (output: $OUT)"
+    PASS=$((PASS+1))
+}
+
+scenario_A2() {
+    setup inactive
+    OUT="$(run_install --enable 2>&1)" || fail "A2: fresh --enable exit != 0"
+    [ ! -s "$CURL_LOG" ] || fail "A2: local install must not download"
+    assert_content "$BIN_DIR/tendpup" "tendpup new" "A2: new binary installed"
+    assert_content "$UNIT_DIR/tendpup.service" "tendpup" "A2: service installed"
+    assert_contains "$LOG" "enable --now tendpup.timer" "A2: timer enabled"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "A2: timer should be active"
+    printf '%s' "$OUT" | grep -q "timer enabled" || fail "A2: enabled message missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "A2: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "config.json" || fail "A2: config guidance missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "tendpup sync" || fail "A2: sync guidance missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
 scenario_B() {
     setup active
     preinstall_old
-    run_install || fail "B: update exit != 0"
+    OUT="$(run_install 2>&1)" || fail "B: update exit != 0"
     assert_content "$BIN_DIR/tendpup" "tendpup new" "B: new binary installed"
-    assert_contains "$LOG" "enable --now tendpup.timer" "B: timer re-enabled"
-    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "B: timer should be active"
+    assert_not_contains "$LOG" "enable --now tendpup.timer" "B: timer must not be enabled by default"
+    assert_contains "$LOG" "disable tendpup.timer" "B: timer disabled"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "B: timer should be stopped and disabled"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "B: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "B: enable next step missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "was active" || fail "B: prior active note missing (output: $OUT)"
+    PASS=$((PASS+1))
+}
+
+scenario_B2() {
+    setup active
+    preinstall_old
+    run_install --enable || fail "B2: update --enable exit != 0"
+    assert_content "$BIN_DIR/tendpup" "tendpup new" "B2: new binary installed"
+    assert_contains "$LOG" "enable --now tendpup.timer" "B2: timer enabled"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "B2: timer should be active"
     PASS=$((PASS+1))
 }
 
 scenario_C() {
     setup inactive
     preinstall_old
-    run_install || fail "C: update exit != 0"
+    OUT="$(run_install 2>&1)" || fail "C: update exit != 0"
     assert_content "$BIN_DIR/tendpup" "tendpup new" "C: new binary installed"
+    assert_contains "$LOG" "disable tendpup.timer" "C: timer disabled"
     assert_not_contains "$LOG" "enable --now tendpup.timer" "C: timer must not be enabled"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "C: timer should stay inactive"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "C: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "optional" || fail "C: optional next step note missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
@@ -503,10 +541,26 @@ scenario_M() {
     assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$OVERRIDE/SHA256SUMS" "M: bootstrap downloads override SHA256SUMS"
     assert_not_contains "$CURL_LOG" "$DEFAULT_VERSION" "M: bootstrap must not use default version"
     assert_content "$BIN_DIR/tendpup" "tendpup new" "M: new binary installed"
-    assert_contains "$LOG" "enable --now tendpup.timer" "M: update re-enables timer"
-    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "M: timer should be active"
+    assert_not_contains "$LOG" "enable --now tendpup.timer" "M: update must not enable timer by default"
+    assert_contains "$LOG" "disable tendpup.timer" "M: timer disabled"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "M: timer should be stopped and disabled"
     printf '%s' "$OUT" | grep -q "installed (arm64)" || fail "M: arm64 arch not printed (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "M: Next steps missing (output: $OUT)"
     [ -z "$(ls -A "$WORK/tmp")" ] || fail "M: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_M2() {
+    setup active
+    preinstall_old
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(run_bootstrap --enable 2>&1)" || fail "M2: bootstrap --enable exit != 0"
+    assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$DEFAULT_VERSION/tendpup-$DEFAULT_VERSION-linux-amd64.tar.gz" "M2: bootstrap downloads default tarball"
+    assert_content "$BIN_DIR/tendpup" "tendpup new" "M2: new binary installed"
+    assert_contains "$LOG" "enable --now tendpup.timer" "M2: --enable passed through to staged child"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "M2: timer should be active"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "M2: bootstrap temp dir not cleaned"
     PASS=$((PASS+1))
 }
 
@@ -544,9 +598,10 @@ scenario_P() {
     OUT="$(run_bootstrap --help 2>&1)" || fail "P: --help exit != 0"
     printf '%s' "$OUT" | grep -q "usage:" || fail "P: --help usage missing (output: $OUT)"
     [ ! -s "$CURL_LOG" ] || fail "P: --help must not download"
-    run_bootstrap --bogus >/dev/null 2>&1
+    OUT="$(run_bootstrap --bogus 2>&1)"
     status=$?
     [ "$status" = "2" ] || fail "P: unknown argument exit $status != 2"
+    printf '%s' "$OUT" | grep -q -- "--no-start was removed" || fail "P: unknown argument message missing removed --no-start note (output: $OUT)"
     [ ! -s "$CURL_LOG" ] || fail "P: unknown argument must not download"
     OUT="$(cd "$WORK/cwd" && TENDPUP_VERSION=bad sh -s < "$WORK/bootstrap/install.sh" 2>&1)" && fail "P: invalid TENDPUP_VERSION should fail"
     printf '%s' "$OUT" | grep -q "invalid TENDPUP_VERSION" || fail "P: invalid version not reported (output: $OUT)"
@@ -623,9 +678,10 @@ scenario_U() {
     PASS=$((PASS+1))
 }
 scenario_W() {
-    # Legacy active timer + binary + units + mirror, fresh tendpup bootstrap:
-    # legacy install removed after success, legacy config/state preserved,
-    # fresh tendpup timer left stopped.
+    # Legacy active timer + binary + units + mirror, fresh tendpup bootstrap
+    # with default flags: legacy install is left untouched and removal
+    # commands are printed; legacy config/state preserved; tendpup timer
+    # stopped and disabled.
     setup inactive
     preinstall_legacy
     echo active > "$WORK/legacy-timer-state"
@@ -634,18 +690,47 @@ scenario_W() {
     OUT="$(run_bootstrap 2>&1)" || fail "W: fresh bootstrap with legacy install exit != 0"
     assert_content "$BIN_DIR/tendpup" "tendpup new" "W: new binary installed"
     assert_content "$UNIT_DIR/tendpup.service" "tendpup" "W: new service installed"
-    [ ! -e "$BIN_DIR/quadletward" ] || fail "W: legacy binary must be removed on success"
-    [ ! -e "$UNIT_DIR/quadletward.service" ] || fail "W: legacy service must be removed on success"
-    [ ! -e "$UNIT_DIR/quadletward.timer" ] || fail "W: legacy timer must be removed on success"
-    [ ! -e "$HOME_DIR/.config/containers/systemd/quadletward" ] || fail "W: legacy mirror must be removed on success"
+    [ -e "$BIN_DIR/quadletward" ] || fail "W: legacy binary must be left untouched by default"
+    [ -e "$UNIT_DIR/quadletward.service" ] || fail "W: legacy service must be left untouched by default"
+    [ -e "$UNIT_DIR/quadletward.timer" ] || fail "W: legacy timer must be left untouched by default"
+    [ -e "$HOME_DIR/.config/containers/systemd/quadletward" ] || fail "W: legacy mirror must be left untouched by default"
     [ -f "$HOME_DIR/.config/quadletward/config.json" ] || fail "W: legacy config dir must be preserved"
     [ -f "$HOME_DIR/.local/state/quadletward/groups.json" ] || fail "W: legacy state dir must be preserved"
-    assert_contains "$LOG" "stop quadletward.timer" "W: legacy timer stopped"
-    assert_contains "$LOG" "disable quadletward.timer" "W: legacy timer disabled"
-    [ "$(cat "$WORK/legacy-timer-state")" = "inactive" ] || fail "W: legacy timer should be inactive"
+    [ "$(cat "$WORK/legacy-timer-state")" = "active" ] || fail "W: legacy timer should stay active"
+    assert_not_contains "$LOG" "stop quadletward.timer" "W: legacy timer must not be stopped by default"
+    assert_not_contains "$LOG" "disable quadletward.timer" "W: legacy timer must not be disabled by default"
+    printf '%s' "$OUT" | grep -q "Legacy quadletward installation detected and left untouched" || fail "W: legacy untouched notice missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "Next steps (optional, to remove legacy quadletward files)" || fail "W: legacy next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "disable --now quadletward.timer" || fail "W: legacy disable command missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "rm -f $BIN_DIR/quadletward" || fail "W: legacy rm command missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "W: tendpup enable next step missing (output: $OUT)"
     assert_not_contains "$LOG" "enable --now tendpup.timer" "W: fresh tendpup timer must not be enabled"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "W: fresh tendpup timer should stay inactive"
     [ -z "$(ls -A "$WORK/tmp")" ] || fail "W: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_W2() {
+    # Legacy active install + --remove-legacy: legacy files removed after
+    # success, legacy config/state preserved, tendpup timer stopped by default.
+    setup inactive
+    preinstall_legacy
+    echo active > "$WORK/legacy-timer-state"
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    run_bootstrap --remove-legacy >/dev/null 2>&1 || fail "W2: bootstrap --remove-legacy exit != 0"
+    assert_content "$BIN_DIR/tendpup" "tendpup new" "W2: new binary installed"
+    [ ! -e "$BIN_DIR/quadletward" ] || fail "W2: legacy binary must be removed"
+    [ ! -e "$UNIT_DIR/quadletward.service" ] || fail "W2: legacy service must be removed"
+    [ ! -e "$UNIT_DIR/quadletward.timer" ] || fail "W2: legacy timer must be removed"
+    [ ! -e "$HOME_DIR/.config/containers/systemd/quadletward" ] || fail "W2: legacy mirror must be removed"
+    [ -f "$HOME_DIR/.config/quadletward/config.json" ] || fail "W2: legacy config dir must be preserved"
+    [ -f "$HOME_DIR/.local/state/quadletward/groups.json" ] || fail "W2: legacy state dir must be preserved"
+    assert_contains "$LOG" "disable quadletward.timer" "W2: legacy timer disabled"
+    [ "$(cat "$WORK/legacy-timer-state")" = "inactive" ] || fail "W2: legacy timer should be inactive"
+    assert_not_contains "$LOG" "enable --now tendpup.timer" "W2: tendpup timer must not be enabled by default"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "W2: tendpup timer should stay inactive"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "W2: bootstrap temp dir not cleaned"
     PASS=$((PASS+1))
 }
 
@@ -655,7 +740,7 @@ scenario_X() {
     setup inactive
     preinstall_legacy
     echo active > "$WORK/legacy-timer-state"
-    FAKE_RELOAD_EXIT=1 run_install && fail "X: install should fail when daemon-reload fails"
+    FAKE_RELOAD_EXIT=1 run_install --remove-legacy && fail "X: install should fail when daemon-reload fails"
     [ ! -e "$BIN_DIR/tendpup" ] || fail "X: new tendpup binary must be removed on rollback"
     [ ! -e "$UNIT_DIR/tendpup.service" ] || fail "X: new tendpup service must be removed on rollback"
     [ ! -e "$UNIT_DIR/tendpup.timer" ] || fail "X: new tendpup timer must be removed on rollback"
@@ -676,7 +761,7 @@ scenario_Y() {
     preinstall_legacy
     echo active > "$WORK/legacy-service-state"
     echo active > "$WORK/legacy-timer-state"
-    FAKE_LEGACY_SERVICE_STUCK=1 run_install && fail "Y: install should fail when legacy quadletward.service will not stop"
+    FAKE_LEGACY_SERVICE_STUCK=1 run_install --remove-legacy && fail "Y: install should fail when legacy quadletward.service will not stop"
     [ ! -e "$BIN_DIR/tendpup" ] || fail "Y: tendpup binary must not be installed"
     [ ! -e "$UNIT_DIR/tendpup.service" ] || fail "Y: tendpup service must not be installed"
     [ ! -e "$UNIT_DIR/tendpup.timer" ] || fail "Y: tendpup timer must not be installed"
@@ -692,8 +777,10 @@ scenario_Y() {
 # user-visible "=== <id>: <banner> ===" output; keep it stable.
 SCENARIOS=(
     "A|fresh install leaves timer stopped and disabled|scenario_A"
-    "B|update with timer active restores active|scenario_B"
-    "C|update with timer paused stays paused|scenario_C"
+    "A2|fresh install --enable enables and starts timer|scenario_A2"
+    "B|update with timer active stops and disables by default|scenario_B"
+    "B2|update with timer active and --enable enables timer|scenario_B2"
+    "C|update with timer paused stops and disables by default|scenario_C"
     "D|daemon-reload failure rolls back (timer was active)|scenario_D"
     "D2|daemon-reload failure rolls back (timer was paused)|scenario_D2"
     "E|staged binary failing version replaces nothing|scenario_E"
@@ -708,6 +795,7 @@ SCENARIOS=(
     "D4|fresh-install stale-active failure removes new files and disables timer|scenario_D4"
     "L|bootstrap fresh install via sh -s|scenario_L"
     "M|bootstrap update honours TENDPUP_VERSION and arm64|scenario_M"
+    "M2|bootstrap --enable passes through to staged child|scenario_M2"
     "N|bootstrap checksum mismatch refuses and cleans up|scenario_N"
     "O|bootstrap root refusal before any download|scenario_O"
     "P|bootstrap argument and version validation before download|scenario_P"
@@ -716,7 +804,8 @@ SCENARIOS=(
     "S|bootstrap curl failure preserves old install and cleans up|scenario_S"
     "T|local payload works via sh install.sh|scenario_T"
     "U|sh ./install.sh in empty dir bootstraps pinned release|scenario_U"
-    "W|legacy active install is removed after fresh tendpup success|scenario_W"
+    "W|legacy active install is left untouched by default|scenario_W"
+    "W2|legacy active install is removed with --remove-legacy|scenario_W2"
     "X|legacy active install is preserved on tendpup rollback|scenario_X"
     "Y|stuck legacy service refuses to install tendpup|scenario_Y"
 )

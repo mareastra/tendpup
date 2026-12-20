@@ -17,6 +17,7 @@
 #   U10. Stuck timer refuses to delete files.
 #   U11. Interactive prompt: n/empty abort, y proceeds.
 #   U12. Stuck service refuses to delete files.
+#   U13. Legacy-only default removal prints rm -rf next steps only for existing legacy config/state.
 # Exit non-zero on the first failed assertion. One temp root holds a
 # per-scenario subdir; an EXIT trap removes it (set
 # TENDPUP_UNINSTALL_TEST_KEEP=1 to preserve it for inspection).
@@ -180,6 +181,9 @@ scenario_U1() {
     assert_contains "$LOG" "daemon-reload" "U1: daemon-reload ran"
     [ "$(cat "$WORK/tendpup-timer-state")" = "inactive" ] || fail "U1: timer should be inactive"
     printf '%s' "$OUT" | grep -q "kept $HOME_DIR/.config/tendpup" || fail "U1: kept summary missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "U1: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "rm -rf $HOME_DIR/.config/tendpup" || fail "U1: config rm next step missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "rm -rf $HOME_DIR/.local/state/tendpup" || fail "U1: state rm next step missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
@@ -197,6 +201,7 @@ scenario_U2() {
     [ ! -e "$BIN_DIR/quadletward" ] || fail "U2: quadletward binary not removed"
     [ ! -e "$HOME_DIR/.config/containers/systemd/tendpup" ] || fail "U2: tendpup mirror not removed"
     [ ! -e "$HOME_DIR/.config/containers/systemd/quadletward" ] || fail "U2: quadletward mirror not removed"
+    printf '%s' "$OUT" | grep -q "configuration and state removed (--purge)" || fail "U2: purge confirmation missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
@@ -221,7 +226,7 @@ scenario_U4() {
     setup
     preinstall_tendpup
     preinstall_legacy
-    run_uninstall --yes || fail "U4: both-names uninstall exit != 0"
+    OUT="$(run_uninstall --yes 2>&1)" || fail "U4: both-names uninstall exit != 0"
     for path in \
         "$BIN_DIR/tendpup" "$BIN_DIR/quadletward" \
         "$UNIT_DIR/tendpup.service" "$UNIT_DIR/tendpup.timer" \
@@ -237,6 +242,12 @@ scenario_U4() {
         "$HOME_DIR/.local/state/quadletward/groups.json"; do
         [ -f "$path" ] || fail "U4: config/state must be kept: $path"
     done
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "U4: Next steps missing (output: $OUT)"
+    for path in \
+        "$HOME_DIR/.config/tendpup" "$HOME_DIR/.config/quadletward" \
+        "$HOME_DIR/.local/state/tendpup" "$HOME_DIR/.local/state/quadletward"; do
+        printf '%s' "$OUT" | grep -q "rm -rf $path" || fail "U4: rm next step missing for $path (output: $OUT)"
+    done
     PASS=$((PASS+1))
 }
 
@@ -245,6 +256,8 @@ scenario_U5() {
     OUT="$(run_uninstall --yes 2>&1)" || fail "U5: nothing-installed uninstall exit != 0"
     OUT="$(run_uninstall --yes 2>&1)" || fail "U5: second nothing-installed uninstall exit != 0"
     printf '%s' "$OUT" | grep -q "configuration and state preserved" || fail "U5: summary missing (output: $OUT)"
+    if printf '%s' "$OUT" | grep -q "rm -rf"; then fail "U5: next steps must not list rm -rf when dirs are absent (output: $OUT)"; fi
+    printf '%s' "$OUT" | grep -q "nothing to remove" || fail "U5: absent dirs note missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
@@ -342,6 +355,20 @@ scenario_U12() {
     PASS=$((PASS+1))
 }
 
+scenario_U13() {
+    setup
+    preinstall_legacy
+    OUT="$(run_uninstall --yes 2>&1)" || fail "U13: legacy-only default uninstall exit != 0"
+    [ ! -e "$BIN_DIR/quadletward" ] || fail "U13: legacy binary not removed"
+    [ -f "$HOME_DIR/.config/quadletward/config.json" ] || fail "U13: legacy config file must be kept"
+    [ -f "$HOME_DIR/.local/state/quadletward/groups.json" ] || fail "U13: legacy state file must be kept"
+    printf '%s' "$OUT" | grep -q "rm -rf $HOME_DIR/.config/quadletward" || fail "U13: legacy config rm next step missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "rm -rf $HOME_DIR/.local/state/quadletward" || fail "U13: legacy state rm next step missing (output: $OUT)"
+    if printf '%s' "$OUT" | grep -q "rm -rf $HOME_DIR/.config/tendpup"; then fail "U13: absent tendpup config must not have rm next step (output: $OUT)"; fi
+    if printf '%s' "$OUT" | grep -q "rm -rf $HOME_DIR/.local/state/tendpup"; then fail "U13: absent tendpup state must not have rm next step (output: $OUT)"; fi
+    PASS=$((PASS+1))
+}
+
 # Table of scenarios: id | banner | function. Banner text is the
 # user-visible "=== <id>: <banner> ===" output; keep it stable.
 SCENARIOS=(
@@ -357,6 +384,7 @@ SCENARIOS=(
     "U10|stuck timer refuses to delete files|scenario_U10"
     "U11|interactive prompt aborts on n/empty, proceeds on y|scenario_U11"
     "U12|stuck service refuses to delete files|scenario_U12"
+    "U13|legacy-only default removal lists rm next steps only for existing legacy dirs|scenario_U13"
 )
 
 for row in "${SCENARIOS[@]}"; do
