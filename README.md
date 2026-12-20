@@ -1,6 +1,6 @@
 # quadletward — keep rootless Podman Quadlets in sync with Git.
 
-Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up. It is primarily for people running a single server who want to deploy and manage Podman Quadlets on it, not Kubernetes clusters or large fleets.
+Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up. It is primarily for people running a single server who want to deploy and manage Podman Quadlets on it and do not want to deploy Kubernetes.
 
 > **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. quadletward mirrors files into `~/.config/containers/systemd/quadletward/`; keep independently managed Quadlets outside that directory. A fixed preflight denylist rejects container options that would allow host-root escalation (privileged mode, host namespaces, dangerous capabilities/devices/security options, and bind mounts of sensitive host paths such as `/`), but it is not a sandbox and does not limit code running as the workload user.
 
