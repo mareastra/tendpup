@@ -119,6 +119,9 @@ func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
 			if err := checkNaming(data, name); err != nil {
 				return nil, err
 			}
+			if err := checkContainer(data, name); err != nil {
+				return nil, err
+			}
 		}
 		s.files[name] = file{mode: mode, data: data}
 	}

@@ -398,3 +398,13 @@ func TestMalformedGroupStateSelfHeals(t *testing.T) {
 	}
 	s.sync()
 }
+
+func TestDenylistRejectsBeforeMutation(t *testing.T) {
+	s := setup(t)
+	write(t, filepath.Join(s.c.Repo, "bundles/app/web.container"), "[Container]\nImage=localhost/test\nVolume=/:/host\n")
+	s.commit()
+	s.rejected("sensitive host mount")
+	if _, err := os.Stat(s.e.owned); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("denied container mutated deployment: %v", err)
+	}
+}

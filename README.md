@@ -2,7 +2,7 @@
 
 Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up.
 
-> **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. quadletward mirrors files into `~/.config/containers/systemd/quadletward/`; keep independently managed Quadlets outside that directory.
+> **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. quadletward mirrors files into `~/.config/containers/systemd/quadletward/`; keep independently managed Quadlets outside that directory. A fixed preflight denylist rejects container options that would allow host-root escalation (privileged mode, host namespaces, dangerous capabilities/devices/security options, and bind mounts of sensitive host paths such as `/`), but it is not a sandbox and does not limit code running as the workload user.
 
 ## First sync
 
@@ -82,7 +82,7 @@ A sync fetches the default branch and validates the layout before changing servi
 | Pause for maintenance | Stop `quadletward.timer`, let any current sync finish, then start the timer when ready. |
 | Roll back a change | Run `git revert` in the workload repository, push the revert and sync again. |
 
-quadletward does not perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
+quadletward does not sandbox the workload repository beyond that fixed host-root denylist (which has no configuration knob), perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
 
 ## Development
 
