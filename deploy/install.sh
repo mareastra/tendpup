@@ -1,9 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # tendpup install.sh — manual operator install/update.
-# Verifies SHA256SUMS, installs the binary + units. The timer is left stopped
-# and disabled on fresh installs and updates, existing config is never deleted,
-# and Next steps are printed. Rollback restores the prior state (undo).
+# Verifies SHA256SUMS, installs the binary + units. Fresh installs leave the
+# timer untouched and print Next steps. Updates drain the timer/service,
+# replace files, reload systemd, and restart the timer only if it was active
+# before (a paused timer stays stopped); enablement is never changed. Existing
+# config is never deleted. Rollback restores the prior state (undo).
 # No self-update: re-running this script is the update path.
 #
 # Usage:
@@ -21,8 +23,9 @@
 #   directory), or invoked any other way (e.g. curl | sh), it bootstraps
 #   the pinned release. A partial payload beside install.sh is refused
 #   rather than bootstrapped over.
-#   The timer is left stopped and disabled on fresh installs and updates
-#   (active or paused), and Next steps are printed.
+#   Fresh installs leave the timer untouched and print Next steps; updates
+#   restore the timer's prior running state (active restarts, paused stays
+#   stopped) and never change enablement.
 #   Any argument is rejected before any check or install runs.
 # Installer safety:
 #  1. SHA256SUMS must list exactly the six payload files (no
@@ -34,12 +37,14 @@
 #     is touched.
 #  4. An exclusive flock serializes installers for the whole run
 #     (a second concurrent install refuses).
-#  5. The timer's prior active state is recorded before it is stopped so
-#     rollback can restore it.
-#  6. Previous binary+units are backed up before replacement; the
-#     timer+service are stopped and verified inactive (drained)
-#     before replacement; any failure after the stop point rolls
-#     them back (EXIT trap) and restores the prior state (undo).
+#  5. On updates (existing binary present), the timer's prior active state
+#     is recorded before it is stopped so rollback and post-reload restart can
+#     restore it. Fresh installs never stop or query the timer.
+#  6. Previous binary+units are backed up before replacement. On updates the
+#     timer+service are stopped and verified inactive (drained) before
+#     replacement; fresh installs only run daemon-reload. Any failure after
+#     the stop point rolls back (EXIT trap) and restores the prior state
+#     (undo).
 #  7. Files are installed by rename from the staging dir (atomic per
 #     file on the same filesystem), never by writing in place.
 set -eu
@@ -219,9 +224,9 @@ BACKUP_DIR="$(mktemp -d "$BIN_DIR/.tendpup-backup.XXXXXX")"
 ROLLOUT_STARTED=0
 INSTALL_OK=0
 PRIOR_TIMER_STATE=""
-HAD_PRIOR=0
-if [ -e "$BIN_DEST" ] || [ -e "$SVC_DEST" ] || [ -e "$TIMER_DEST" ]; then
-    HAD_PRIOR=1
+EXISTING_INSTALL=0
+if [ -f "$BIN_DEST" ]; then
+    EXISTING_INSTALL=1
 fi
 
 restore_file() {
@@ -238,15 +243,13 @@ restore_file() {
 }
 
 restore_timer() {
-    # Fresh-install rollback (HAD_PRIOR=0) always ends stopped and disabled,
-    # even if a stale timer was active before this run. Existing installs
-    # preserve the timer's prior active state: active -> start it,
-    # paused/inactive -> leave it stopped.
-    if [ "$HAD_PRIOR" = "0" ]; then
-        # With no prior payload files the timer must end stopped and disabled
-        # so a stale enable cannot fire against a missing binary.
-        sys stop tendpup.timer 2>/dev/null || true
-        sys disable tendpup.timer 2>/dev/null || true
+    # Fresh-install rollback (EXISTING_INSTALL=0): the success path never
+    # touched the timer, so rollback does not either (no stop/disable/start).
+    # Existing installs preserve the timer's prior active state: active ->
+    # start it, paused/inactive -> leave it stopped. Enablement is never
+    # changed.
+    if [ "$EXISTING_INSTALL" = "0" ]; then
+        return 0
     elif [ "$PRIOR_TIMER_STATE" = "active" ]; then
         sys start tendpup.timer 2>/dev/null || true
     else
@@ -299,12 +302,14 @@ if ! "$STAGE_DIR/tendpup" version >/dev/null 2>&1; then
 fi
 
 # --- 4. Record prior timer state, BEFORE stopping anything ----------------
-PRIOR_TIMER_STATE="$(sys is-active tendpup.timer 2>/dev/null || true)"
-case "$PRIOR_TIMER_STATE" in
-    "") echo "install.sh: could not determine prior timer state (systemctl error); refusing to install" >&2; exit 1 ;;
-    active) ;;
-    *) PRIOR_TIMER_STATE="inactive" ;;
-esac
+if [ "$EXISTING_INSTALL" = "1" ]; then
+    PRIOR_TIMER_STATE="$(sys is-active tendpup.timer 2>/dev/null || true)"
+    case "$PRIOR_TIMER_STATE" in
+        "") echo "install.sh: could not determine prior timer state (systemctl error); refusing to install" >&2; exit 1 ;;
+        active) ;;
+        *) PRIOR_TIMER_STATE="inactive" ;;
+    esac
+fi
 
 # --- 5. Back up previous files, then stop + replace -----------------------
 if [ -f "$BIN_DEST" ]; then cp -p "$BIN_DEST" "$BACKUP_DIR/tendpup"; fi
@@ -313,19 +318,22 @@ if [ -f "$TIMER_DEST" ]; then cp -p "$TIMER_DEST" "$BACKUP_DIR/tendpup.timer"; f
 
 ROLLOUT_STARTED=1
 
-# L6: drain the timer/service around the update so a tick cannot run
-# against a half-replaced binary/units.
-sys stop tendpup.timer 2>/dev/null || true
-sys stop tendpup.service 2>/dev/null || true
-# Drain check: `stop` failures are tolerated above only for
-# not-loaded units (fresh install); a still-active unit means a sync
-# may be running against the binary/units about to be replaced.
-for unit in tendpup.timer tendpup.service; do
-    if [ "$(sys is-active "$unit" 2>/dev/null || true)" = "active" ]; then
-        echo "install.sh: $unit still active after stop; refusing to replace files under a running sync" >&2
-        exit 1
-    fi
-done
+# L6: on updates, drain the timer/service around the update so a tick
+# cannot run against a half-replaced binary/units. Fresh installs never
+# stop the timer.
+if [ "$EXISTING_INSTALL" = "1" ]; then
+    sys stop tendpup.timer 2>/dev/null || true
+    sys stop tendpup.service 2>/dev/null || true
+    # Drain check: `stop` failures are tolerated above only for
+    # not-loaded units; a still-active unit means a sync may be running
+    # against the binary/units about to be replaced.
+    for unit in tendpup.timer tendpup.service; do
+        if [ "$(sys is-active "$unit" 2>/dev/null || true)" = "active" ]; then
+            echo "install.sh: $unit still active after stop; refusing to replace files under a running sync" >&2
+            exit 1
+        fi
+    done
+fi
 
 # Atomic per file: rename from the staging dir onto the destination.
 mv -f "$STAGE_DIR/tendpup" "$BIN_DEST"
@@ -335,32 +343,31 @@ mv -f "$STAGE_DIR/tendpup.service" "$SVC_DEST"
 mv -f "$STAGE_DIR/tendpup.timer" "$TIMER_DEST"
 
 sys daemon-reload
+if [ "$EXISTING_INSTALL" = "1" ] && [ "$PRIOR_TIMER_STATE" = "active" ]; then
+    sys start tendpup.timer
+fi
 
 # --- 6. Timer outcome + next steps -----------------------------------------
-# The timer is left stopped and disabled for every prior state (fresh,
-# active, paused). Fresh installs still need config + a first manual sync
-# before enabling.
-sys stop tendpup.timer 2>/dev/null || true
-sys disable tendpup.timer 2>/dev/null || true
-case "$HAD_PRIOR:$PRIOR_TIMER_STATE" in
+# Fresh installs leave the timer untouched and print Next steps. Updates
+# restore the timer's prior running state without changing enablement.
+case "$EXISTING_INSTALL:$PRIOR_TIMER_STATE" in
     0:*)
-        echo "tendpup installed ($ARCH); timer left stopped and disabled (fresh install)"
+        echo "tendpup installed ($ARCH); timer left unchanged (fresh install)"
+        echo "Next steps:"
+        echo "  Configure ~/.config/tendpup/config.json (see config.json.example)"
+        echo "  Run: tendpup sync"
+        echo "  Enable the timer: systemctl --user enable --now tendpup.timer"
         ;;
     1:active)
-        echo "tendpup installed ($ARCH); timer stopped and disabled (was active before install)"
+        echo "tendpup installed ($ARCH); timer restarted (was active before install)"
         ;;
     1:inactive)
-        echo "tendpup installed ($ARCH); timer stopped and disabled (was paused before install)"
+        echo "tendpup installed ($ARCH); timer left stopped (was paused before install)"
         ;;
     *)
-        echo "tendpup installed ($ARCH); timer stopped and disabled (prior state $PRIOR_TIMER_STATE)"
+        echo "tendpup installed ($ARCH); timer left unchanged (prior state $PRIOR_TIMER_STATE)"
         ;;
 esac
-echo "Next steps:"
-echo "  Configure ~/.config/tendpup/config.json (see config.json.example)"
-echo "  Run: tendpup sync"
-echo "  Enable the timer: systemctl --user enable --now tendpup.timer"
-
 INSTALL_OK=1
 # Intentional tautology: explicit success exit works around ShellCheck SC2329.
 if [ "$INSTALL_OK" = "1" ]; then

@@ -6,21 +6,21 @@
 # and a fake `tendpup` binary, so no real systemd/user manager is
 # touched.
 # Cases from the SCENARIOS table below (id, banner, scenario function):
-#   A. Fresh install, timer previously inactive  -> binary+units installed, timer stopped+disabled, Next steps printed.
-#   B. Update, timer previously active             -> timer stopped+disabled, Next steps printed.
-#   C. Update, timer previously paused/inactive    -> timer stopped+disabled, Next steps printed.
+#   A. Fresh install, timer previously inactive  -> binary+units installed, timer untouched, Next steps printed.
+#   B. Update, timer previously active             -> drained, files replaced, timer restarted (active), no Next steps.
+#   C. Update, timer previously paused/inactive    -> drained, files replaced, timer left stopped, no Next steps.
 #   D. Post-stop failure (daemon-reload fails)   -> previous binary+units restored, timer prior state restored.
 #   E. Staged binary fails `version`             -> nothing replaced, timer never stopped.
 #   F. Unsupported arch / SHA mismatch           -> nothing replaced, timer never stopped.
-#   G. Fresh install with stale active timer     -> binary+units installed, timer stopped+disabled, no enable, instructions printed.
+#   G. Fresh install with stale active timer     -> binary+units installed, timer untouched (remains active), no enable, instructions printed.
 #   H. Any argument (--bogus, extra)              -> exits 2, usage on stderr, old binary preserved, timer untouched, no download.
 #   I. Installer lock held by another process    -> refuse, nothing replaced, timer never stopped.
 #   J. tendpup.service will not stop (active)   -> drain check refuses to replace files.
 #   K. SHA256SUMS omits a payload                -> exact-manifest check refuses, nothing replaced.
-#   D3. Fresh-install post-stop failure          -> new files removed, timer stopped+disabled.
-#   D4. Fresh-install stale-active post-stop failure -> new files removed, timer stopped+disabled (not started).
-#   L. Bootstrap fresh install via `sh -s`       -> downloads default archive+manifest, installs, timer not enabled, instructions printed, temp cleaned.
-#   M. Bootstrap update with TENDPUP_VERSION + aarch64 (default) -> override arm64 URLs, timer stopped+disabled, Next steps, temp cleaned.
+#   D3. Fresh-install post-stop failure          -> new files removed, timer untouched.
+#   D4. Fresh-install stale-active post-stop failure -> new files removed, timer remains active (untouched).
+#   L. Bootstrap fresh install via `sh -s`       -> downloads default archive+manifest, installs, timer untouched, instructions printed, temp cleaned.
+#   M. Bootstrap update with TENDPUP_VERSION + aarch64 (default) -> override arm64 URLs, timer restarted (active), no Next steps, temp cleaned.
 #   N. Bootstrap checksum mismatch                -> refuses, old binary preserved, timer untouched, temp cleaned.
 #   O. Bootstrap as root                          -> refuses before any download.
 #   P. Bootstrap argument and version validation -> rejects arguments and invalid version before any download.
@@ -29,6 +29,7 @@
 #   S. Bootstrap curl failure                       -> refuses, old install preserved, temp cleaned.
 #   T. Local install via `sh install.sh`            -> installs without downloading.
 #   U. `sh ./install.sh` in empty dir               -> bootstraps pinned release.
+#   V. Units present without binary                 -> treated as fresh, timer untouched, units replaced, Next steps printed.
 # Exit non-zero on the first failed assertion. One temp root holds a
 # per-scenario subdir; an EXIT trap removes it (set
 # TENDPUP_INSTALL_TEST_KEEP=1 to preserve it for inspection).
@@ -141,9 +142,11 @@ scenario_A() {
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "A: new binary installed"
     assert_contains "$UNIT_DIR/tendpup.service" "tendpup" "A: service installed"
     assert_contains "$LOG" "daemon-reload" "A: daemon-reload ran"
-    assert_contains "$LOG" "disable tendpup.timer" "A: timer disabled"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "A: timer must not be enabled"
-    assert_not_contains "$LOG" "systemctl --user enable" "A: timer must not be enabled"
+    assert_not_contains "$LOG" "stop tendpup.timer" "A: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "A: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "A: timer must not be started"
+    assert_not_contains "$LOG" "enable" "A: timer must not be enabled"
+    assert_not_contains "$LOG" "is-active" "A: fresh install must not query timer state"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "A: timer should be inactive"
     printf '%s' "$OUT" | grep -q "Next steps" || fail "A: Next steps missing (output: $OUT)"
     printf '%s' "$OUT" | grep -q "config.json.example" || fail "A: config guidance missing (output: $OUT)"
@@ -158,13 +161,19 @@ scenario_B() {
     preinstall_old
     OUT="$(run_install 2>&1)" || fail "B: update exit != 0"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "B: new binary installed"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "B: timer must not be enabled by default"
-    assert_contains "$LOG" "disable tendpup.timer" "B: timer disabled"
-    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "B: timer should be stopped and disabled"
-    printf '%s' "$OUT" | grep -q "Next steps" || fail "B: Next steps missing (output: $OUT)"
-    printf '%s' "$OUT" | grep -q "tendpup sync" || fail "B: sync guidance missing (output: $OUT)"
-    printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "B: enable next step missing (output: $OUT)"
+    assert_contains "$LOG" "stop tendpup.timer" "B: drain stops timer"
+    assert_contains "$LOG" "start tendpup.timer" "B: timer restarted after reload"
+    assert_not_contains "$LOG" "disable tendpup.timer" "B: timer must not be disabled"
+    assert_not_contains "$LOG" "enable" "B: timer must not be enabled"
+    reload_line="$(grep -n 'daemon-reload' "$LOG" | cut -d: -f1 | head -n 1)"
+    start_line="$(grep -n 'start tendpup.timer' "$LOG" | cut -d: -f1 | head -n 1)"
+    [ "$reload_line" -lt "$start_line" ] || fail "B: timer start must happen after daemon-reload"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "B: timer should be active after update"
+    printf '%s' "$OUT" | grep -q "restarted" || fail "B: restarted status missing (output: $OUT)"
     printf '%s' "$OUT" | grep -q "was active" || fail "B: prior active note missing (output: $OUT)"
+    if printf '%s' "$OUT" | grep -q "Next steps"; then
+        fail "B: Next steps must not be printed on update (output: $OUT)"
+    fi
     PASS=$((PASS+1))
 }
 
@@ -174,13 +183,16 @@ scenario_C() {
     preinstall_old
     OUT="$(run_install 2>&1)" || fail "C: update exit != 0"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "C: new binary installed"
-    assert_contains "$LOG" "disable tendpup.timer" "C: timer disabled"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "C: timer must not be enabled"
+    assert_contains "$LOG" "stop tendpup.timer" "C: drain stops timer"
+    assert_not_contains "$LOG" "start tendpup.timer" "C: timer must not be started"
+    assert_not_contains "$LOG" "disable tendpup.timer" "C: timer must not be disabled"
+    assert_not_contains "$LOG" "enable" "C: timer must not be enabled"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "C: timer should stay inactive"
-    printf '%s' "$OUT" | grep -q "Next steps" || fail "C: Next steps missing (output: $OUT)"
-    printf '%s' "$OUT" | grep -q "tendpup sync" || fail "C: sync guidance missing (output: $OUT)"
-    printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "C: enable next step missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "left stopped" || fail "C: left-stopped status missing (output: $OUT)"
     printf '%s' "$OUT" | grep -q "was paused" || fail "C: paused status missing (output: $OUT)"
+    if printf '%s' "$OUT" | grep -q "Next steps"; then
+        fail "C: Next steps must not be printed on update (output: $OUT)"
+    fi
     PASS=$((PASS+1))
 }
 
@@ -191,6 +203,7 @@ scenario_D() {
     assert_contains "$BIN_DIR/tendpup" "tendpup old" "D: old binary restored"
     assert_contains "$UNIT_DIR/tendpup.service" "old service" "D: old service restored"
     assert_contains "$UNIT_DIR/tendpup.timer" "old timer" "D: old timer restored"
+    assert_contains "$LOG" "stop tendpup.timer" "D: drain stops timer before failure"
     assert_contains "$LOG" "start tendpup.timer" "D: timer restored to active"
     [ "$(cat "$WORK/timer-state")" = "active" ] || fail "D: timer should be active after rollback"
     PASS=$((PASS+1))
@@ -201,7 +214,10 @@ scenario_D2() {
     preinstall_old
     FAKE_RELOAD_EXIT=1 run_install && fail "D2: install should fail"
     assert_contains "$BIN_DIR/tendpup" "tendpup old" "D2: old binary restored"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "D2: timer must not be enabled on rollback"
+    assert_contains "$LOG" "stop tendpup.timer" "D2: drain stops timer before failure"
+    assert_not_contains "$LOG" "start tendpup.timer" "D2: timer must not be started on rollback"
+    assert_not_contains "$LOG" "disable tendpup.timer" "D2: timer must not be disabled on rollback"
+    assert_not_contains "$LOG" "enable" "D2: timer must not be enabled on rollback"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "D2: timer should stay inactive after rollback"
     PASS=$((PASS+1))
 }
@@ -212,23 +228,32 @@ scenario_D3() {
     [ ! -e "$BIN_DIR/tendpup" ] || fail "D3: new binary must be removed on fresh rollback"
     [ ! -e "$UNIT_DIR/tendpup.service" ] || fail "D3: new service must be removed on fresh rollback"
     [ ! -e "$UNIT_DIR/tendpup.timer" ] || fail "D3: new timer must be removed on fresh rollback"
-    assert_contains "$LOG" "disable tendpup.timer" "D3: timer must be disabled on fresh rollback"
+    assert_contains "$LOG" "daemon-reload" "D3: daemon-reload attempted"
+    assert_not_contains "$LOG" "stop tendpup.timer" "D3: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "D3: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "D3: timer must not be started"
+    assert_not_contains "$LOG" "enable" "D3: timer must not be enabled"
+    assert_not_contains "$LOG" "is-active" "D3: fresh install must not query timer state"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "D3: timer should stay inactive after rollback"
     PASS=$((PASS+1))
 }
 
 scenario_D4() {
-    # Fresh install (no prior payload) with a stale active timer state and a
-    # post-stop failure: rollback must stop+disable, never start the timer,
-    # and remove the new files.
+    # Fresh install (no prior binary) with a stale active timer state and a
+    # post-stop failure: rollback must leave the timer untouched (active) and
+    # remove the new files.
     setup active
     FAKE_RELOAD_EXIT=1 run_install && fail "D4: fresh install with stale active timer should fail when daemon-reload fails"
     [ ! -e "$BIN_DIR/tendpup" ] || fail "D4: new binary must be removed on fresh rollback"
     [ ! -e "$UNIT_DIR/tendpup.service" ] || fail "D4: new service must be removed on fresh rollback"
     [ ! -e "$UNIT_DIR/tendpup.timer" ] || fail "D4: new timer must be removed on fresh rollback"
-    assert_contains "$LOG" "disable tendpup.timer" "D4: timer must be disabled on fresh rollback"
-    assert_not_contains "$LOG" "start tendpup.timer" "D4: timer must not be started on fresh rollback"
-    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "D4: timer should end inactive after rollback"
+    assert_contains "$LOG" "daemon-reload" "D4: daemon-reload attempted"
+    assert_not_contains "$LOG" "stop tendpup.timer" "D4: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "D4: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "D4: timer must not be started"
+    assert_not_contains "$LOG" "enable" "D4: timer must not be enabled"
+    assert_not_contains "$LOG" "is-active" "D4: fresh install must not query timer state"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "D4: timer should remain active (untouched) after rollback"
     PASS=$((PASS+1))
 }
 
@@ -264,18 +289,21 @@ scenario_F2() {
 }
 
 scenario_G() {
-    # Fresh install (no prior payload) with a stale active timer state:
-    # must stop and disable it rather than enable it.
+    # Fresh install (no prior binary) with a stale active timer state:
+    # must leave the timer untouched rather than stop/disable/enable it.
     setup active
     OUT="$(run_install 2>&1)" || fail "G: fresh install with stale active timer exit != 0"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "G: new binary installed"
     assert_contains "$UNIT_DIR/tendpup.service" "tendpup" "G: service installed"
     assert_contains "$LOG" "daemon-reload" "G: daemon-reload ran"
-    assert_contains "$LOG" "stop tendpup.timer" "G: stale timer stopped"
-    assert_contains "$LOG" "disable tendpup.timer" "G: stale timer disabled"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "G: timer must not be enabled on fresh install"
-    assert_not_contains "$LOG" "systemctl --user enable" "G: timer must not be enabled on fresh install"
-    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "G: timer should be inactive"
+    assert_not_contains "$LOG" "stop tendpup.timer" "G: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "G: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "G: timer must not be started"
+    assert_not_contains "$LOG" "enable" "G: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "is-active" "G: fresh install must not query timer state"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "G: timer should remain active (untouched)"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "G: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "G: enable instructions missing (output: $OUT)"
     printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "G: enable instructions missing (output: $OUT)"
     PASS=$((PASS+1))
 }
@@ -349,10 +377,15 @@ scenario_L() {
     assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$DEFAULT_VERSION/SHA256SUMS" "L: bootstrap downloads release SHA256SUMS"
     assert_contains "$CURL_LOG" "connect-timeout 10 --max-time 120" "L: bootstrap curl has timeouts"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "L: new binary installed"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "L: timer must not be enabled on fresh install"
-    assert_not_contains "$LOG" "systemctl --user enable" "L: timer must not be enabled on fresh install"
+    assert_contains "$LOG" "daemon-reload" "L: daemon-reload ran"
+    assert_not_contains "$LOG" "stop tendpup.timer" "L: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "L: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "L: timer must not be started"
+    assert_not_contains "$LOG" "enable" "L: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "is-active" "L: fresh install must not query timer state"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "L: timer should stay inactive"
     printf '%s' "$OUT" | grep -q "bootstrapping tendpup $DEFAULT_VERSION (linux-amd64)" || fail "L: bootstrap version/arch not printed (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "L: Next steps missing (output: $OUT)"
     printf '%s' "$OUT" | grep -q "enable --now tendpup.timer" || fail "L: enable instructions missing (output: $OUT)"
     [ -z "$(ls -A "$WORK/tmp")" ] || fail "L: bootstrap temp dir not cleaned"
     PASS=$((PASS+1))
@@ -369,11 +402,17 @@ scenario_M() {
     assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$OVERRIDE/SHA256SUMS" "M: bootstrap downloads override SHA256SUMS"
     assert_not_contains "$CURL_LOG" "$DEFAULT_VERSION" "M: bootstrap must not use default version"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "M: new binary installed"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "M: update must not enable timer by default"
-    assert_contains "$LOG" "disable tendpup.timer" "M: timer disabled"
-    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "M: timer should be stopped and disabled"
+    assert_contains "$LOG" "stop tendpup.timer" "M: drain stops timer"
+    assert_contains "$LOG" "start tendpup.timer" "M: timer restarted after reload"
+    assert_not_contains "$LOG" "disable tendpup.timer" "M: timer must not be disabled"
+    assert_not_contains "$LOG" "enable" "M: update must not enable timer by default"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "M: timer should be active after update"
     printf '%s' "$OUT" | grep -q "installed (arm64)" || fail "M: arm64 arch not printed (output: $OUT)"
-    printf '%s' "$OUT" | grep -q "Next steps" || fail "M: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "restarted" || fail "M: restarted status missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "was active" || fail "M: prior active note missing (output: $OUT)"
+    if printf '%s' "$OUT" | grep -q "Next steps"; then
+        fail "M: Next steps must not be printed on update (output: $OUT)"
+    fi
     [ -z "$(ls -A "$WORK/tmp")" ] || fail "M: bootstrap temp dir not cleaned"
     PASS=$((PASS+1))
 }
@@ -449,7 +488,12 @@ scenario_R() {
     OUT="$(run_bootstrap 2>&1)" || fail "R: piped bootstrap with payload in cwd exit != 0"
     assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$DEFAULT_VERSION/tendpup-$DEFAULT_VERSION-linux-amd64.tar.gz" "R: piped invocation must bootstrap despite payload in cwd"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "R: new binary installed"
-    assert_not_contains "$LOG" "enable --now tendpup.timer" "R: timer must not be enabled on fresh install"
+    assert_contains "$LOG" "daemon-reload" "R: daemon-reload ran"
+    assert_not_contains "$LOG" "stop tendpup.timer" "R: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "R: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "R: timer must not be started"
+    assert_not_contains "$LOG" "enable" "R: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "is-active" "R: fresh install must not query timer state"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "R: timer should stay inactive"
     [ -z "$(ls -A "$WORK/tmp")" ] || fail "R: bootstrap temp dir not cleaned"
     PASS=$((PASS+1))
@@ -474,7 +518,12 @@ scenario_T() {
     OUT="$(cd "$WORK/pkg" && sh install.sh 2>&1)" || fail "T: local sh install.sh exit != 0"
     [ ! -s "$CURL_LOG" ] || fail "T: local sh install.sh must not download"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "T: new binary installed"
-    assert_not_contains "$LOG" "systemctl --user enable" "T: timer must not be enabled on fresh install"
+    assert_contains "$LOG" "daemon-reload" "T: daemon-reload ran"
+    assert_not_contains "$LOG" "stop tendpup.timer" "T: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "T: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "T: timer must not be started"
+    assert_not_contains "$LOG" "enable" "T: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "is-active" "T: fresh install must not query timer state"
     [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "T: timer should stay inactive"
     PASS=$((PASS+1))
 }
@@ -488,31 +537,58 @@ scenario_U() {
     OUT="$(cd "$WORK/emptydir" && sh ./install.sh 2>&1)" || fail "U: sh ./install.sh in empty dir exit != 0"
     assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$DEFAULT_VERSION/tendpup-$DEFAULT_VERSION-linux-amd64.tar.gz" "U: install.sh with no payload must bootstrap pinned release"
     assert_contains "$BIN_DIR/tendpup" "tendpup new" "U: new binary installed"
-    assert_not_contains "$LOG" "systemctl --user enable" "U: timer must not be enabled on fresh install"
-    [ -z "$(ls -A "$WORK/tmp")" ] || fail "U: bootstrap temp dir not cleaned"
+    assert_contains "$LOG" "daemon-reload" "U: daemon-reload ran"
+    assert_not_contains "$LOG" "stop tendpup.timer" "U: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "U: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "U: timer must not be started"
+    assert_not_contains "$LOG" "enable" "U: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "is-active" "U: fresh install must not query timer state"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "U: timer should stay inactive"
+    PASS=$((PASS+1))
+}
+
+scenario_V() {
+    # Units present but no binary: treated as fresh. Existing units are still
+    # backed up/overwritten, timer stays untouched, Next steps printed.
+    setup inactive
+    echo "# old service" > "$UNIT_DIR/tendpup.service"
+    echo "# old timer" > "$UNIT_DIR/tendpup.timer"
+    OUT="$(run_install 2>&1)" || fail "V: units-only install exit != 0"
+    assert_contains "$BIN_DIR/tendpup" "tendpup new" "V: new binary installed"
+    assert_not_contains "$UNIT_DIR/tendpup.service" "old service" "V: old service replaced"
+    assert_not_contains "$UNIT_DIR/tendpup.timer" "old timer" "V: old timer replaced"
+    assert_contains "$LOG" "daemon-reload" "V: daemon-reload ran"
+    assert_not_contains "$LOG" "stop tendpup.timer" "V: timer must not be stopped"
+    assert_not_contains "$LOG" "disable tendpup.timer" "V: timer must not be disabled"
+    assert_not_contains "$LOG" "start tendpup.timer" "V: timer must not be started"
+    assert_not_contains "$LOG" "enable" "V: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "is-active" "V: fresh install must not query timer state"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "V: timer should stay inactive"
+    printf '%s' "$OUT" | grep -q "Next steps" || fail "V: Next steps missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "fresh install" || fail "V: fresh install status missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
 # Table of scenarios: id | banner | function. Banner text is the
 # user-visible "=== <id>: <banner> ===" output; keep it stable.
 SCENARIOS=(
-    "A|fresh install leaves timer stopped and disabled|scenario_A"
-    "B|update with timer active stops and disables by default|scenario_B"
-    "C|update with timer paused stops and disables by default|scenario_C"
+    "A|fresh install leaves timer untouched|scenario_A"
+    "B|update with timer active restarts it|scenario_B"
+    "C|update with timer paused leaves it stopped|scenario_C"
     "D|daemon-reload failure rolls back (timer was active)|scenario_D"
     "D2|daemon-reload failure rolls back (timer was paused)|scenario_D2"
     "E|staged binary failing version replaces nothing|scenario_E"
     "F1|unsupported arch replaces nothing|scenario_F1"
     "F2|SHA mismatch replaces nothing|scenario_F2"
-    "G|fresh install with stale active timer stops and disables it|scenario_G"
+    "G|fresh install with stale active timer leaves it untouched|scenario_G"
     "H|any argument exits 2 before touching install|scenario_H"
     "I|installer lock held refuses concurrent install|scenario_I"
     "J|service that will not stop refuses to replace files|scenario_J"
     "K|manifest omitting a payload refuses to install|scenario_K"
-    "D3|fresh-install failure removes new files and disables timer|scenario_D3"
-    "D4|fresh-install stale-active failure removes new files and disables timer|scenario_D4"
-    "L|bootstrap fresh install via sh -s|scenario_L"
-    "M|bootstrap update honours TENDPUP_VERSION and arm64|scenario_M"
+    "D3|fresh-install failure removes new files and leaves timer untouched|scenario_D3"
+    "D4|fresh-install stale-active failure removes new files and leaves timer active|scenario_D4"
+    "L|bootstrap fresh install leaves timer untouched|scenario_L"
+    "M|bootstrap update with active timer restarts it|scenario_M"
     "N|bootstrap checksum mismatch refuses and cleans up|scenario_N"
     "O|bootstrap root refusal before any download|scenario_O"
     "P|bootstrap argument and version validation before download|scenario_P"
@@ -521,6 +597,7 @@ SCENARIOS=(
     "S|bootstrap curl failure preserves old install and cleans up|scenario_S"
     "T|local payload works via sh install.sh|scenario_T"
     "U|sh ./install.sh in empty dir bootstraps pinned release|scenario_U"
+    "V|units present without binary treated as fresh|scenario_V"
 )
 export SCENARIOS
 

@@ -14,7 +14,7 @@ Run as the workload user:
 curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh | sh
 ```
 
-The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. It never enables the timer: fresh installs and updates leave `tendpup.timer` stopped and disabled (an active or paused timer is stopped and disabled too), and the installer prints Next steps to configure the repo, run the first sync and enable the timer. Re-running the same command updates tendpup with the same behavior. The installer accepts no arguments; any argument is rejected with a usage error.
+The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. Fresh installs leave `tendpup.timer` untouched and print Next steps to configure the repo, run the first sync and enable the timer. Updates stop the timer and service, replace the files, reload systemd, and restart the timer only if it was active before; a paused timer stays stopped. Enablement is never changed. Re-running the same command updates tendpup with the same behavior. The installer accepts no arguments; any argument is rejected with a usage error.
 
 Pin a specific release by passing `TENDPUP_VERSION` to the `sh` side of the pipe; replace `vYYYY.MM.DD.NN` with the release tag you want:
 
@@ -54,7 +54,7 @@ Download and verify the Linux release archive yourself from the [releases page](
 )
 ```
 
-Get the expected digest from a trusted source, such as the project's release page. A checksum from the same untrusted mirror as the archive does not establish authenticity. The installer leaves the timer stopped and disabled on fresh installs and updates (an active or paused timer is stopped and disabled) and prints Next steps. It never enables the timer automatically.
+Get the expected digest from a trusted source, such as the project's release page. A checksum from the same untrusted mirror as the archive does not establish authenticity. Fresh installs leave the timer untouched and print Next steps; updates stop the timer and service, replace the files, reload systemd, and restart the timer only if it was active before (a paused timer stays stopped). Enablement is never changed.
 
 ### 2. Point tendpup at your workloads
 
@@ -107,7 +107,7 @@ A sync fetches the default branch and validates the layout before changing servi
 | --- | --- |
 | Retire one workload | Delete its whole group from Git. |
 | Retire all workloads | Remove the groups but keep a tracked file such as `bundles/README.md` so Git retains the root. |
-| Pause for maintenance | Stop `tendpup.timer`, let any current sync finish, then start the timer when ready. |
+| Pause for maintenance | Stop `tendpup.timer`, let any current sync finish, then start the timer when ready. Updating while paused leaves the timer stopped. |
 | Roll back a change | Run `git revert` in the workload repository, push the revert and sync again. |
 
 tendpup does not sandbox the workload repository beyond that fixed host-root denylist (which has no configuration knob), perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
