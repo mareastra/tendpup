@@ -400,7 +400,7 @@ func TestMalformedGroupStateSelfHeals(t *testing.T) {
 }
 
 func TestReservedUnitsRejected(t *testing.T) {
-	for _, name := range []string{"tendpup", "quadletward"} {
+	for _, name := range []string{"tendpup"} {
 		s := setup(t)
 		write(t, filepath.Join(s.c.Repo, "bundles", name, name+".container"), "[Container]\nImage=localhost/test\n")
 		s.commit()

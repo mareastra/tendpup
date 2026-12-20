@@ -47,6 +47,14 @@ func serviceFor(path string) string {
 	return ""
 }
 
+func isNameOverrideKey(key string) bool {
+	switch key {
+	case "ServiceName", "Alias":
+		return true
+	}
+	return false
+}
+
 // Only plain, filename-named, directly runnable containers are managed. In
 // particular, naming overrides and aliases would let a file capture a second
 // service outside the ownership checks.
@@ -55,14 +63,16 @@ func checkNaming(data []byte, path string) error {
 		var line []byte
 		line, data, _ = bytes.Cut(data, []byte{'\n'})
 		key, _, ok := bytes.Cut(line, []byte{'='})
-		if ok {
-			switch string(bytes.TrimSpace(key)) {
-			case "ServiceName", "Alias":
-				return fmt.Errorf("service name overrides are unsupported in %q", path)
-			}
+		if ok && isNameOverrideKey(string(bytes.TrimSpace(key))) {
+			return fmt.Errorf("service name overrides are unsupported in %q", path)
 		}
 	}
 	return nil
+}
+
+func isDropinDir(name string) bool {
+	stem, ok := strings.CutSuffix(filepath.Base(name), ".d")
+	return ok && (serviceFor(stem) != "" || serviceFor("."+stem) != "")
 }
 
 func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
@@ -71,12 +81,12 @@ func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
 	for _, e := range entries {
 		name := e.Path
 		group := groupOf(name)
-		dir := e.Mode == "040000"
+		dir := e.Mode == git.ModeDir
 		if strings.IndexFunc(name, unicode.IsControl) >= 0 {
 			return nil, fmt.Errorf("unsupported control character in %q", name)
 		}
 		if dir {
-			if stem, ok := strings.CutSuffix(filepath.Base(name), ".d"); ok && (serviceFor(stem) != "" || serviceFor("."+stem) != "") {
+			if isDropinDir(name) {
 				return nil, fmt.Errorf("Quadlet drop-ins are unsupported: %q", name)
 			}
 			if name == group {
@@ -87,9 +97,9 @@ func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
 		}
 		var mode fs.FileMode
 		switch e.Mode {
-		case "100644":
+		case git.ModeFile:
 			mode = 0o644
-		case "100755":
+		case git.ModeExec:
 			mode = 0o755
 		default:
 			return nil, fmt.Errorf("expected a regular file, not Git mode %s: %q", e.Mode, name)
@@ -152,17 +162,21 @@ type plan struct {
 func groupIDs(entries []git.Entry) map[string]string {
 	out := map[string]string{}
 	for _, e := range entries {
-		if groupOf(e.Path) == e.Path && e.Mode == "040000" {
+		if groupOf(e.Path) == e.Path && e.Mode == git.ModeDir {
 			out[e.Path] = e.ID
 		}
 	}
 	return out
 }
 
+func isSpecialEntry(d fs.DirEntry) bool {
+	return d.Type()&^fs.ModeDir != 0
+}
+
 func compare(root string, want *snapshot, previous []git.Entry, applied map[string]string) (*plan, error) {
 	p := &plan{changed: map[string]bool{}, units: map[string]bool{}}
 	for _, e := range previous {
-		if filepath.Ext(e.Path) == ".container" && filepath.Dir(e.Path) == groupOf(e.Path) && e.Mode != "040000" {
+		if filepath.Ext(e.Path) == ".container" && filepath.Dir(e.Path) == groupOf(e.Path) && e.Mode != git.ModeDir {
 			p.units[serviceFor(e.Path)] = true
 		}
 	}
@@ -202,7 +216,7 @@ func compare(root string, want *snapshot, previous []git.Entry, applied map[stri
 			p.units[unit] = true
 		}
 		f, ok := want.files[name]
-		if !ok || f.mode.IsDir() != d.IsDir() || d.Type()&^(fs.ModeDir) != 0 {
+		if !ok || f.mode.IsDir() != d.IsDir() || isSpecialEntry(d) {
 			p.remove = append(p.remove, name)
 			p.changed[groupOf(name)] = true
 			return nil // WalkDir never follows a symlink.

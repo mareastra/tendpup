@@ -133,7 +133,7 @@ func (e engine) sync(cfg config.Config) error {
 	}
 	st.Groups = applied
 	for group, tree := range st.malformed {
-		fmt.Fprintf(e.log, "warning: recorded state for group %q points at unreachable commit/tree %.12s; redeploying desired state\n", group, tree)
+		warnUnreachableState(e.log, group, tree)
 	}
 	for group, tree := range applied {
 		ok, err := repo.ObjectExists(tree, "tree")
@@ -141,7 +141,7 @@ func (e engine) sync(cfg config.Config) error {
 			return err
 		}
 		if !ok {
-			fmt.Fprintf(e.log, "warning: recorded state for group %q points at unreachable commit/tree %.12s; redeploying desired state\n", group, tree)
+			warnUnreachableState(e.log, group, tree)
 			delete(applied, group)
 		}
 	}
@@ -162,9 +162,8 @@ func (e engine) sync(cfg config.Config) error {
 	live := make(map[string]status, len(all))
 	reload := len(p.changed) != 0
 	for _, unit := range keys(all) {
-		// Reserve both our own unit and the legacy quadletward.service name
-		// (transition).
-		if unit == "tendpup.service" || unit == "quadletward.service" {
+		// Reserve tendpup.service.
+		if unit == "tendpup.service" {
 			return fmt.Errorf("%s is reserved for tendpup", unit)
 		}
 		st, err := e.manager.inspect(unit)
@@ -172,7 +171,7 @@ func (e engine) sync(cfg config.Config) error {
 			return err
 		}
 		if st.source != "" && (!strings.HasPrefix(st.source, e.owned+"/") || serviceFor(st.source) != unit) {
-			return fmt.Errorf("%s conflicts with %q", unit, st.source)
+			return conflictErr(unit, st.source)
 		}
 		if path, ok := want.units[unit]; ok && st.source != filepath.Join(e.owned, path) {
 			reload = true
@@ -195,10 +194,7 @@ func (e engine) sync(cfg config.Config) error {
 	}
 	for _, unit := range keys(all) {
 		if _, keep := want.units[unit]; !keep && live[unit].source != "" {
-			if err := e.action("stop", unit); err != nil {
-				if serr := saveState(statePath, st); serr != nil {
-					return fmt.Errorf("%w (also saving state: %v)", err, serr)
-				}
+			if err := e.actionOrSave("stop", unit, statePath, st); err != nil {
 				return err
 			}
 		}
@@ -237,24 +233,15 @@ func (e engine) sync(cfg config.Config) error {
 		verb := "start"
 		if live[unit].active {
 			if !p.changed[group] {
-				groupUnits[group]--
-				if groupUnits[group] == 0 {
-					applied[group] = want.groups[group]
-				}
+				markGroupDone(groupUnits, applied, want.groups, group)
 				continue
 			}
 			verb = "restart"
 		}
-		if err := e.action(verb, unit); err != nil {
-			if serr := saveState(statePath, st); serr != nil {
-				return fmt.Errorf("%w (also saving state: %v)", err, serr)
-			}
+		if err := e.actionOrSave(verb, unit, statePath, st); err != nil {
 			return err
 		}
-		groupUnits[group]--
-		if groupUnits[group] == 0 {
-			applied[group] = want.groups[group]
-		}
+		markGroupDone(groupUnits, applied, want.groups, group)
 	}
 	if commit != last {
 		if err := repo.RecordSuccess(commit); err != nil {
@@ -273,4 +260,26 @@ func (e engine) sync(cfg config.Config) error {
 func (e engine) action(verb, unit string) error {
 	fmt.Fprintln(e.log, verb, unit)
 	return e.manager.action(verb, unit)
+}
+
+func (e engine) actionOrSave(verb, unit, statePath string, st state) error {
+	err := e.action(verb, unit)
+	if err == nil {
+		return nil
+	}
+	if serr := saveState(statePath, st); serr != nil {
+		return fmt.Errorf("%w (also saving state: %v)", err, serr)
+	}
+	return err
+}
+
+func markGroupDone(groupUnits map[string]int, applied, wantGroups map[string]string, group string) {
+	groupUnits[group]--
+	if groupUnits[group] == 0 {
+		applied[group] = wantGroups[group]
+	}
+}
+
+func warnUnreachableState(w io.Writer, group, tree string) {
+	fmt.Fprintf(w, "warning: recorded state for group %q points at unreachable commit/tree %.12s; redeploying desired state\n", group, tree)
 }

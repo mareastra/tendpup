@@ -18,6 +18,13 @@ type Repo string
 
 const success = "refs/tendpup/last-success"
 
+// Git tree entry modes.
+const (
+	ModeDir  = "040000"
+	ModeFile = "100644"
+	ModeExec = "100755"
+)
+
 func run(args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
@@ -27,6 +34,11 @@ func run(args ...string) ([]byte, error) {
 
 func (r Repo) git(args ...string) ([]byte, error) {
 	return run(append([]string{"--git-dir", string(r)}, args...)...)
+}
+
+func exitedWith(err error, code int) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == code
 }
 
 func (r Repo) Fetch(remote string) (string, error) {
@@ -59,8 +71,7 @@ func (r Repo) LastSuccess() (string, error) {
 	// missing ref exits 1.
 	out, err := r.git("rev-parse", "--verify", "--quiet", success)
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		if exitedWith(err, 1) {
 			return "", nil
 		}
 		return "", fmt.Errorf("read last-successful commit: %w", err)
@@ -108,8 +119,7 @@ func (r Repo) ObjectExists(id, kind string) (bool, error) {
 	}
 	out, err := r.git("rev-parse", "--verify", "--quiet", "--end-of-options", id+"^{"+kind+"}")
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		if exitedWith(err, 1) {
 			return false, nil
 		}
 		return false, fmt.Errorf("check %s %.12s: %w", kind, id, err)
@@ -134,7 +144,7 @@ func (r Repo) Entries(commit, root string) ([]Entry, error) {
 		}
 		header, _, _ := bytes.Cut(entry, []byte{'\t'})
 		fields := bytes.Fields(header)
-		if len(fields) != 3 || string(fields[0]) != "040000" {
+		if len(fields) != 3 || string(fields[0]) != ModeDir {
 			return nil, fmt.Errorf("%q: %w", root, ErrRoot)
 		}
 		tree = string(fields[2])

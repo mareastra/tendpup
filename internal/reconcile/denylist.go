@@ -189,20 +189,22 @@ func scalar(raw string) string {
 	return strings.TrimSpace(strings.Join(splitWords(raw), " "))
 }
 
-func isTrue(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on", "y", "t":
-		return true
+func parseBool(v string, vals ...string) bool {
+	norm := strings.ToLower(strings.TrimSpace(v))
+	for _, val := range vals {
+		if norm == val {
+			return true
+		}
 	}
 	return false
 }
 
+func isTrue(v string) bool {
+	return parseBool(v, "1", "true", "yes", "on", "y", "t")
+}
+
 func isFalse(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "0", "false", "no", "off", "n", "f":
-		return true
-	}
-	return false
+	return parseBool(v, "0", "false", "no", "off", "n", "f")
 }
 
 func hostNamespace(v string) bool {
@@ -298,6 +300,10 @@ func dangerousDevice(v string) bool {
 	return false
 }
 
+func sensitiveMountErr(file, src string) error {
+	return fmt.Errorf("%s: sensitive host mount source %q is not allowed", file, src)
+}
+
 func checkVolume(v, file string) error {
 	parts := strings.SplitN(v, ":", 3)
 	if len(parts) < 2 {
@@ -308,7 +314,7 @@ func checkVolume(v, file string) error {
 		return nil
 	}
 	if sensitivePath(src) {
-		return fmt.Errorf("%s: sensitive host mount source %q is not allowed", file, src)
+		return sensitiveMountErr(file, src)
 	}
 	return nil
 }
@@ -323,11 +329,19 @@ func checkMount(v, file string) error {
 		case "source", "src":
 			src := strings.TrimSpace(val)
 			if src != "" && sensitivePath(src) {
-				return fmt.Errorf("%s: sensitive host mount source %q is not allowed", file, src)
+				return sensitiveMountErr(file, src)
 			}
 		}
 	}
 	return nil
+}
+
+// valueFlags are Podman short flags that consume the rest of the flag cluster
+// (or the next argument) as their value. Other short flags are boolean and
+// skipped when scanning a cluster.
+var valueFlags = map[byte]bool{
+	'a': true, 'c': true, 'e': true, 'm': true, 'p': true,
+	'l': true, 'u': true, 'v': true, 'w': true,
 }
 
 func checkPodmanArgs(args []string, file string) error {
@@ -413,7 +427,7 @@ func checkPodmanArgs(args []string, file string) error {
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			for j := 1; j < len(arg); j++ {
 				c := arg[j]
-				if !strings.ContainsRune("acempluvw", rune(c)) {
+				if !valueFlags[c] {
 					continue
 				}
 				val := arg[j+1:]
@@ -509,7 +523,6 @@ func sensitiveHome(rest string) bool {
 	}
 	for _, prefix := range []string{
 		".ssh/", ".gnupg/", ".docker/", ".config/containers", ".config/systemd",
-		".config/quadletward", ".local/state/quadletward",
 		".config/tendpup", ".local/state/tendpup", ".local/share/containers",
 		".kube/", ".aws/", ".azure/",
 	} {

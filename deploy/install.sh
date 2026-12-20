@@ -1,18 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # tendpup install.sh — manual operator install/update.
-# Verifies SHA256SUMS, installs the binary + units. By default the timer is
-# left stopped and disabled on fresh installs and updates, existing config is
-# never deleted, and Next steps are printed. --enable and --remove-legacy are
-# opt-in. Rollback restores the prior state (undo).
+# Verifies SHA256SUMS, installs the binary + units. The timer is left stopped
+# and disabled on fresh installs and updates, existing config is never deleted,
+# and Next steps are printed. Rollback restores the prior state (undo).
 # No self-update: re-running this script is the update path.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh | sh
-#   ./install.sh [--enable] [--remove-legacy]   (from an extracted release directory)
-#   ./install.sh --help
-#   --enable         enable and start tendpup.timer after install
-#   --remove-legacy  remove legacy quadletward binary/units/mirror after success
+#   ./install.sh   (from an extracted release directory)
 #   TENDPUP_VERSION=vYYYY.MM.DD.NN overrides the pinned default
 #   release tag when bootstrapping (not a local payload install).
 #
@@ -25,10 +21,9 @@
 #   directory), or invoked any other way (e.g. curl | sh), it bootstraps
 #   the pinned release. A partial payload beside install.sh is refused
 #   rather than bootstrapped over.
-#   By default the timer is left stopped and disabled on fresh installs and
-#   updates (active or paused), and Next steps are printed. --enable enables
-#   and starts it; --remove-legacy opts into removing legacy quadletward files.
-#   Unknown arguments are rejected before any check or install runs.
+#   The timer is left stopped and disabled on fresh installs and updates
+#   (active or paused), and Next steps are printed.
+#   Any argument is rejected before any check or install runs.
 # Installer safety:
 #  1. SHA256SUMS must list exactly the six payload files (no
 #     omissions/extras) and verify first (integrity, not authenticity).
@@ -50,6 +45,7 @@
 set -eu
 
 VERSION="${TENDPUP_VERSION:-v2026.12.20.04}"
+PAYLOAD_FILES="config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh"
 
 # Single systemctl --user entry point (preserves argv exactly).
 sys() {
@@ -58,25 +54,13 @@ sys() {
 
 # Bootstrap mode: run without an extracted release payload (e.g. curl | sh).
 BOOT_DIR=""
-BOOT_CHILD=""
 bootstrap_cleanup() {
     status=$?
-    trap - EXIT INT TERM HUP
-    if [ -n "$BOOT_CHILD" ]; then
-        kill "$BOOT_CHILD" 2>/dev/null || true
-    fi
+    trap - EXIT
     if [ -n "$BOOT_DIR" ]; then
         rm -rf "$BOOT_DIR"
     fi
     exit "$status"
-}
-bootstrap_signal() {
-    # $1 = conventional 128+signal exit status.
-    trap - INT TERM HUP
-    if [ -n "$BOOT_CHILD" ]; then
-        kill "$BOOT_CHILD" 2>/dev/null || true
-    fi
-    exit "$1"
 }
 bootstrap() {
     for tool in curl tar sha256sum; do
@@ -95,9 +79,6 @@ bootstrap() {
     echo "install.sh: bootstrapping tendpup $VERSION (linux-$ARCH)"
     BOOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tendpup-install.XXXXXX")"
     trap bootstrap_cleanup EXIT
-    trap 'bootstrap_signal 130' INT
-    trap 'bootstrap_signal 143' TERM
-    trap 'bootstrap_signal 129' HUP
     base="https://github.com/mareastra/tendpup/releases/download/$VERSION"
     tarball="tendpup-$VERSION-linux-$ARCH.tar.gz"
     if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$BOOT_DIR/$tarball" "$base/$tarball"; then
@@ -127,44 +108,29 @@ bootstrap() {
         exit 1
     fi
     extracted="$BOOT_DIR/tendpup-$VERSION-linux-$ARCH"
-    for f in config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh SHA256SUMS; do
+    for f in $PAYLOAD_FILES SHA256SUMS; do
         if [ ! -f "$extracted/$f" ]; then
             echo "install.sh: extracted release payload missing $f" >&2
             exit 1
         fi
     done
-    # Run the child in the background so a trapped signal interrupts wait
-    # and lets us kill the direct child before EXIT cleanup removes BOOT_DIR.
-    # Assumes the signal is sent to this process; a grandchild can outlive
-    # the killed child unless the whole process group is signalled.
-    TENDPUP_BOOTSTRAPPED=1 sh "$extracted/install.sh" "$@" &
-    BOOT_CHILD=$!
-    if wait "$BOOT_CHILD"; then
+    if TENDPUP_BOOTSTRAPPED=1 sh "$extracted/install.sh"; then
         status=0
     else
         status=$?
     fi
-    BOOT_CHILD=""
     exit "$status"
 }
 
-# Parse args BEFORE anything else (before root/checksum/install work).
+# Reject any argument BEFORE root/checksum/install work.
 usage() {
-    echo "usage: ./install.sh [--enable] [--remove-legacy]"
-    echo "  --enable         enable and start tendpup.timer after install"
-    echo "  --remove-legacy  remove legacy quadletward binary/units/mirror after success"
+    echo "usage: ./install.sh"
 }
 
-ENABLE=0
-REMOVE_LEGACY=0
-for arg in "$@"; do
-    case "$arg" in
-        --enable) ENABLE=1 ;;
-        --remove-legacy) REMOVE_LEGACY=1 ;;
-        --help|-h) usage; exit 0 ;;
-        *) echo "install.sh: unknown argument: $arg (note: --no-start was removed; the timer is only enabled with --enable)" >&2; usage >&2; exit 2 ;;
-    esac
-done
+if [ "$#" -ne 0 ]; then
+    usage >&2
+    exit 2
+fi
 if [ "$(id -u)" = "0" ]; then
     echo "install.sh: refusing to run as root" >&2
     exit 1
@@ -183,7 +149,10 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 LOCAL_PAYLOAD=0
 if [ "${0##*/}" = "install.sh" ]; then
     payload_count=0
-    for f in tendpup tendpup.service tendpup.timer uninstall.sh config.json.example SHA256SUMS; do
+    for f in $PAYLOAD_FILES SHA256SUMS; do
+        if [ "$f" = "install.sh" ]; then
+            continue
+        fi
         if [ -f "$DIR/$f" ]; then
             payload_count=$((payload_count+1))
         fi
@@ -201,7 +170,7 @@ if [ "$LOCAL_PAYLOAD" != "1" ]; then
         echo "install.sh: extracted release payload missing" >&2
         exit 1
     fi
-    bootstrap "$@"
+    bootstrap
 fi
 
 cd "$DIR"
@@ -214,8 +183,9 @@ fi
 # Exact manifest: `sha256sum -c` alone would accept a manifest that
 # omits or adds payload files (e.g. an unverified tendpup.timer).
 # Require exactly the six bare filenames staged below.
-if [ "$(awk '{print $2}' SHA256SUMS | sort | tr '\n' ' ')" != "config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh " ]; then
-    echo "install.sh: SHA256SUMS must list exactly: config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh" >&2
+expected_manifest="$(for f in $PAYLOAD_FILES; do printf '%s\n' "$f"; done | sort | tr '\n' ' ')"
+if [ "$(awk '{print $2}' SHA256SUMS | sort | tr '\n' ' ')" != "$expected_manifest" ]; then
+    echo "install.sh: SHA256SUMS must list exactly: $PAYLOAD_FILES" >&2
     exit 1
 fi
 if ! sha256sum -c SHA256SUMS; then
@@ -253,18 +223,6 @@ HAD_PRIOR=0
 if [ -e "$BIN_DEST" ] || [ -e "$SVC_DEST" ] || [ -e "$TIMER_DEST" ]; then
     HAD_PRIOR=1
 fi
-# Legacy quadletward installation detection. Legacy presence is NOT a
-# tendpup prior install: a fresh tendpup install still leaves its timer
-# stopped and disabled. Legacy config/state directories are never touched.
-LEGACY_BIN="$BIN_DIR/quadletward"
-LEGACY_SVC="$UNIT_DIR/quadletward.service"
-LEGACY_TIMER="$UNIT_DIR/quadletward.timer"
-LEGACY_MIRROR="$HOME/.config/containers/systemd/quadletward"
-LEGACY_PRESENT=0
-if [ -e "$LEGACY_BIN" ] || [ -e "$LEGACY_SVC" ] || [ -e "$LEGACY_TIMER" ] || [ -e "$LEGACY_MIRROR" ]; then
-    LEGACY_PRESENT=1
-fi
-LEGACY_TIMER_STATE=""
 
 restore_file() {
     # $1 = backup path, $2 = destination, $3 = mode.
@@ -294,11 +252,6 @@ restore_timer() {
     else
         sys stop tendpup.timer 2>/dev/null || true
     fi
-    # Rollback leaves legacy files untouched; restore its timer only if it
-    # was active before the drain and legacy removal was requested.
-    if [ "$LEGACY_PRESENT" = "1" ] && [ "$REMOVE_LEGACY" = "1" ] && [ "$LEGACY_TIMER_STATE" = "active" ]; then
-        sys start quadletward.timer 2>/dev/null || true
-    fi
 }
 
 rollback() {
@@ -311,60 +264,11 @@ rollback() {
     echo "install.sh: rollback complete" >&2
 }
 
-legacy_cleanup() {
-    # Best-effort cleanup after a successful tendpup install. Failures warn
-    # and never roll back tendpup. Legacy config/state directories stay.
-    if [ "$LEGACY_PRESENT" != "1" ]; then
-        return 0
-    fi
-    LEGACY_WARN=0
-    if ! sys stop quadletward.timer 2>/dev/null; then
-        echo "install.sh: warning: failed to stop legacy quadletward.timer" >&2
-        LEGACY_WARN=1
-    fi
-    if ! sys stop quadletward.service 2>/dev/null; then
-        echo "install.sh: warning: failed to stop legacy quadletward.service" >&2
-        LEGACY_WARN=1
-    fi
-    if ! sys disable quadletward.timer 2>/dev/null; then
-        echo "install.sh: warning: failed to disable legacy quadletward.timer" >&2
-        LEGACY_WARN=1
-    fi
-    if ! sys disable quadletward.service 2>/dev/null; then
-        echo "install.sh: warning: failed to disable legacy quadletward.service" >&2
-        LEGACY_WARN=1
-    fi
-    if ! rm -f "$LEGACY_SVC" "$LEGACY_TIMER" 2>/dev/null; then
-        echo "install.sh: warning: failed to remove legacy quadletward unit files" >&2
-        LEGACY_WARN=1
-    fi
-    if ! sys daemon-reload 2>/dev/null; then
-        echo "install.sh: warning: failed to daemon-reload after legacy cleanup" >&2
-        LEGACY_WARN=1
-    fi
-    if ! rm -f "$LEGACY_BIN" 2>/dev/null; then
-        echo "install.sh: warning: failed to remove legacy quadletward binary" >&2
-        LEGACY_WARN=1
-    fi
-    if ! rm -rf "$LEGACY_MIRROR" 2>/dev/null; then
-        echo "install.sh: warning: failed to remove legacy quadletward mirror" >&2
-        LEGACY_WARN=1
-    fi
-    if [ "$LEGACY_WARN" = "0" ]; then
-        echo "install.sh: legacy quadletward installation removed (config and state preserved)"
-    else
-        echo "install.sh: legacy quadletward cleanup incomplete (warnings above); leftover files can be removed with deploy/uninstall.sh" >&2
-    fi
-}
-
 cleanup() {
     status=$?
     trap - EXIT INT TERM HUP
     if [ "$INSTALL_OK" != "1" ] && [ "$ROLLOUT_STARTED" = "1" ]; then
         rollback || echo "install.sh: rollback failed; inspect $BIN_DEST $SVC_DEST $TIMER_DEST manually" >&2
-    fi
-    if [ "$INSTALL_OK" = "1" ] && [ "$REMOVE_LEGACY" = "1" ]; then
-        legacy_cleanup
     fi
     rm -rf "$STAGE_DIR" "$BACKUP_DIR"
     exit "$status"
@@ -375,7 +279,10 @@ trap 'exit 1' INT TERM HUP
 # --- 3. Stage atomically + verify exec BEFORE replacing -------------------
 # install.sh, config.json.example and SHA256SUMS are staged for
 # verification only (staged copies are never executed or installed).
-cp tendpup tendpup.service tendpup.timer install.sh uninstall.sh config.json.example SHA256SUMS "$STAGE_DIR/"
+for f in $PAYLOAD_FILES; do
+    cp "$f" "$STAGE_DIR/"
+done
+cp SHA256SUMS "$STAGE_DIR/"
 chmod 0755 "$STAGE_DIR/tendpup"
 chmod 0644 "$STAGE_DIR/tendpup.service" "$STAGE_DIR/tendpup.timer"
 
@@ -398,14 +305,6 @@ case "$PRIOR_TIMER_STATE" in
     active) ;;
     *) PRIOR_TIMER_STATE="inactive" ;;
 esac
-LEGACY_TIMER_STATE=""
-if [ "$LEGACY_PRESENT" = "1" ] && [ "$REMOVE_LEGACY" = "1" ]; then
-    LEGACY_TIMER_STATE="$(sys is-active quadletward.timer 2>/dev/null || true)"
-    case "$LEGACY_TIMER_STATE" in
-        active) ;;
-        *) LEGACY_TIMER_STATE="inactive" ;;
-    esac
-fi
 
 # --- 5. Back up previous files, then stop + replace -----------------------
 if [ -f "$BIN_DEST" ]; then cp -p "$BIN_DEST" "$BACKUP_DIR/tendpup"; fi
@@ -418,10 +317,6 @@ ROLLOUT_STARTED=1
 # against a half-replaced binary/units.
 sys stop tendpup.timer 2>/dev/null || true
 sys stop tendpup.service 2>/dev/null || true
-if [ "$LEGACY_PRESENT" = "1" ] && [ "$REMOVE_LEGACY" = "1" ]; then
-    sys stop quadletward.timer 2>/dev/null || true
-    sys stop quadletward.service 2>/dev/null || true
-fi
 # Drain check: `stop` failures are tolerated above only for
 # not-loaded units (fresh install); a still-active unit means a sync
 # may be running against the binary/units about to be replaced.
@@ -431,14 +326,6 @@ for unit in tendpup.timer tendpup.service; do
         exit 1
     fi
 done
-if [ "$LEGACY_PRESENT" = "1" ] && [ "$REMOVE_LEGACY" = "1" ]; then
-    for unit in quadletward.timer quadletward.service; do
-        if [ "$(sys is-active "$unit" 2>/dev/null || true)" = "active" ]; then
-            echo "install.sh: $unit still active after stop; refusing to replace files under a running sync" >&2
-            exit 1
-        fi
-    done
-fi
 
 # Atomic per file: rename from the staging dir onto the destination.
 mv -f "$STAGE_DIR/tendpup" "$BIN_DEST"
@@ -450,60 +337,29 @@ mv -f "$STAGE_DIR/tendpup.timer" "$TIMER_DEST"
 sys daemon-reload
 
 # --- 6. Timer outcome + next steps -----------------------------------------
-# Default leaves the timer stopped and disabled for every prior state (fresh,
-# active, paused). Only --enable starts and enables it. Fresh installs still
-# need config + a first manual sync before enabling.
-if [ "$ENABLE" = "1" ]; then
-    sys enable --now tendpup.timer
-    echo "tendpup installed ($ARCH); timer enabled (--enable)"
-    if [ "$HAD_PRIOR" = "0" ]; then
-        echo "Next steps:"
-        echo "  Configure ~/.config/tendpup/config.json (see config.json.example)"
-        echo "  Run: tendpup sync"
-    fi
-else
-    sys stop tendpup.timer 2>/dev/null || true
-    sys disable tendpup.timer 2>/dev/null || true
-    case "$HAD_PRIOR:$PRIOR_TIMER_STATE" in
-        0:*)
-            echo "tendpup installed ($ARCH); timer left stopped and disabled (fresh install)"
-            echo "Next steps:"
-            echo "  Configure ~/.config/tendpup/config.json (see config.json.example)"
-            echo "  Run: tendpup sync"
-            echo "  Enable the timer: systemctl --user enable --now tendpup.timer"
-            ;;
-        1:active)
-            echo "tendpup installed ($ARCH); timer stopped and disabled (was active before install)"
-            echo "Next steps:"
-            echo "  Re-enable the timer: systemctl --user enable --now tendpup.timer"
-            ;;
-        1:inactive)
-            echo "tendpup installed ($ARCH); timer stopped and disabled (was paused before install)"
-            echo "Next steps (optional; timer was paused):"
-            echo "  systemctl --user enable --now tendpup.timer"
-            ;;
-        *)
-            echo "tendpup installed ($ARCH); timer stopped and disabled (prior state $PRIOR_TIMER_STATE)"
-            echo "Next steps:"
-            echo "  Enable the timer: systemctl --user enable --now tendpup.timer"
-            ;;
-    esac
-fi
-
-if [ "$LEGACY_PRESENT" = "1" ] && [ "$REMOVE_LEGACY" != "1" ]; then
-    echo "Legacy quadletward installation detected and left untouched."
-    echo "Next steps (optional, to remove legacy quadletward files):"
-    echo "  systemctl --user disable --now quadletward.timer"
-    echo "  rm -f $BIN_DIR/quadletward $UNIT_DIR/quadletward.service $UNIT_DIR/quadletward.timer"
-    echo "  rm -rf $LEGACY_MIRROR"
-    echo "  systemctl --user daemon-reload"
-    if [ -e "$HOME/.config/quadletward" ]; then
-        echo "  $HOME/.config/quadletward (untouched)"
-    fi
-    if [ -e "$HOME/.local/state/quadletward" ]; then
-        echo "  $HOME/.local/state/quadletward (untouched)"
-    fi
-fi
+# The timer is left stopped and disabled for every prior state (fresh,
+# active, paused). Fresh installs still need config + a first manual sync
+# before enabling.
+sys stop tendpup.timer 2>/dev/null || true
+sys disable tendpup.timer 2>/dev/null || true
+case "$HAD_PRIOR:$PRIOR_TIMER_STATE" in
+    0:*)
+        echo "tendpup installed ($ARCH); timer left stopped and disabled (fresh install)"
+        ;;
+    1:active)
+        echo "tendpup installed ($ARCH); timer stopped and disabled (was active before install)"
+        ;;
+    1:inactive)
+        echo "tendpup installed ($ARCH); timer stopped and disabled (was paused before install)"
+        ;;
+    *)
+        echo "tendpup installed ($ARCH); timer stopped and disabled (prior state $PRIOR_TIMER_STATE)"
+        ;;
+esac
+echo "Next steps:"
+echo "  Configure ~/.config/tendpup/config.json (see config.json.example)"
+echo "  Run: tendpup sync"
+echo "  Enable the timer: systemctl --user enable --now tendpup.timer"
 
 INSTALL_OK=1
 # Intentional tautology: explicit success exit works around ShellCheck SC2329.

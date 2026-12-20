@@ -10,6 +10,7 @@ cd -- "$(dirname -- "$0")"
 echo "=== sh -n (install.sh/uninstall.sh are #!/bin/sh) + bash -n (bash scripts) ==="
 sh -n deploy/install.sh
 sh -n deploy/uninstall.sh
+bash -n deploy/testlib.sh
 bash -n deploy/install_test.sh
 bash -n deploy/uninstall_test.sh
 bash -n check.sh
@@ -18,9 +19,9 @@ echo "=== install.sh shell test harness (fake systemctl/uname) ==="
 bash deploy/install_test.sh
 echo "=== uninstall.sh shell test harness (fake systemctl/id) ==="
 bash deploy/uninstall_test.sh
-echo "=== shellcheck (required: deploy/install.sh deploy/install_test.sh deploy/uninstall.sh deploy/uninstall_test.sh) ==="
+echo "=== shellcheck (required: deploy/install.sh deploy/uninstall.sh deploy/testlib.sh deploy/install_test.sh deploy/uninstall_test.sh) ==="
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck deploy/install.sh deploy/install_test.sh deploy/uninstall.sh deploy/uninstall_test.sh
+  shellcheck deploy/install.sh deploy/uninstall.sh deploy/testlib.sh deploy/install_test.sh deploy/uninstall_test.sh
   echo "shellcheck: clean"
 else
   echo "shellcheck: required but not found (install shellcheck, e.g. via mise)" >&2

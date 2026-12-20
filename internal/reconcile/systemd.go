@@ -24,6 +24,18 @@ type manager interface {
 	action(string, ...string) error
 }
 
+func isGeneratorDir(name string) bool {
+	switch filepath.Base(name) {
+	case "generator", "generator.early", "generator.late":
+		return true
+	}
+	return false
+}
+
+func conflictErr(name, path string) error {
+	return fmt.Errorf("%s conflicts with %q", name, path)
+}
+
 type systemd struct{}
 
 // A generator can shadow a vendor unit, and the live manager may not yet
@@ -41,14 +53,13 @@ func (systemd) checkNative(names map[string]bool) error {
 		if !filepath.IsAbs(dir) {
 			return errors.New("expected an absolute systemd user unit path")
 		}
-		switch filepath.Base(dir) {
-		case "generator", "generator.early", "generator.late":
+		if isGeneratorDir(dir) {
 			continue // Generator ownership is identified via SourcePath.
 		}
 		for name := range names {
 			path := filepath.Join(dir, name)
 			if _, err := os.Lstat(path); err == nil {
-				return fmt.Errorf("%s conflicts with %q", name, path)
+				return conflictErr(name, path)
 			} else if !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
@@ -66,7 +77,7 @@ func (systemd) inspect(unit string) (status, error) {
 			props[k] = v
 		}
 	}
-	// A fresh mirror has no generated units yet, and deleting legacy Quadlet
+	// A fresh mirror has no generated units yet, and deleting stale Quadlet
 	// sources can leave a stale ActiveState behind. systemctl show exits
 	// nonzero for not-found units, so tolerate a missing fragment before the
 	// error check, but keep rejecting an inconsistent not-found with a path.
@@ -80,8 +91,7 @@ func (systemd) inspect(unit string) (status, error) {
 		return status{}, fmt.Errorf("cannot manage %s (load state %q)", unit, props["LoadState"])
 	}
 	source := props["SourcePath"]
-	switch filepath.Base(filepath.Dir(props["FragmentPath"])) {
-	case "generator", "generator.early", "generator.late":
+	if isGeneratorDir(filepath.Dir(props["FragmentPath"])) {
 		if source != "" {
 			return status{source, props["ActiveState"] == "active"}, nil
 		}
@@ -157,7 +167,7 @@ func checkExternal(roots []string, owned string, names map[string]bool) error {
 				continue
 			}
 			if names[name] {
-				return fmt.Errorf("%s conflicts with %q", name, path)
+				return conflictErr(name, path)
 			}
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("not a regular Quadlet: %q", path)
@@ -194,7 +204,7 @@ func checkExternalNames(path string, names map[string]bool) error {
 			continue
 		}
 		key = strings.TrimSpace(key)
-		if key != "ServiceName" && key != "Alias" {
+		if !isNameOverrideKey(key) {
 			continue
 		}
 		for _, field := range strings.Fields(value) {
@@ -203,7 +213,7 @@ func checkExternalNames(path string, names map[string]bool) error {
 				name += ".service"
 			}
 			if names[name] {
-				return fmt.Errorf("%s conflicts with %q", name, path)
+				return conflictErr(name, path)
 			}
 		}
 	}

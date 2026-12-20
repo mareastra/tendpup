@@ -14,7 +14,7 @@ Run as the workload user:
 curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh | sh
 ```
 
-The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. By default it never enables the timer: fresh installs and updates leave `tendpup.timer` stopped and disabled (an active or paused timer is stopped and disabled too), and the installer prints Next steps to configure the repo, run the first sync and enable the timer. Re-running the same command updates tendpup with the same default behavior. The former `--no-start` opt-out flag has been removed: passing it now fails as an unknown argument.
+The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. It never enables the timer: fresh installs and updates leave `tendpup.timer` stopped and disabled (an active or paused timer is stopped and disabled too), and the installer prints Next steps to configure the repo, run the first sync and enable the timer. Re-running the same command updates tendpup with the same behavior. The installer accepts no arguments; any argument is rejected with a usage error.
 
 Pin a specific release by passing `TENDPUP_VERSION` to the `sh` side of the pipe; replace `vYYYY.MM.DD.NN` with the release tag you want:
 
@@ -31,22 +31,6 @@ sh ./install.sh
 ```
 
 Piping the script, or running the downloaded `install.sh` in an empty directory, bootstraps the pinned release: it downloads and verifies the release archive, then executes the release's own `install.sh`. Local payload mode is an internal mechanism used by that bootstrap re-exec and the manual extracted-release flow; it is used only when the script is invoked as `install.sh` beside the complete extracted payload. A partial payload beside `install.sh` is refused rather than bootstrapped over.
-
-### Installer options (opt-in)
-
-Two flags change the default behavior. Download and inspect the installer first:
-
-```sh
-curl -fsSLO https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh
-less install.sh
-sh ./install.sh --enable
-sh ./install.sh --remove-legacy
-```
-
-- `--enable` enables and starts `tendpup.timer` after a successful install. On a fresh install, configure the repo and run the first sync before relying on the timer; the installer still prints Next steps when this flag is omitted.
-- `--remove-legacy` removes a legacy `quadletward` binary, user units and mirror after a successful install. Legacy `~/.config/quadletward` and `~/.local/state/quadletward` directories are preserved. Without this flag, a detected legacy install is left untouched and the installer prints commands to remove it manually.
-
-Both flags also work with the piped form (`curl -fsSL ... | sh -s -- --enable`), but inspect the downloaded script first as shown above. These flags and the new stopped-by-default behavior take effect with the next release once the installer pin is bumped; until then, the branch bootstrap installs the currently pinned release with its behavior.
 
 ### Manual install / verify before running
 
@@ -70,7 +54,7 @@ Download and verify the Linux release archive yourself from the [releases page](
 )
 ```
 
-Get the expected digest from a trusted source, such as the project's release page. A checksum from the same untrusted mirror as the archive does not establish authenticity. By default the installer leaves the timer stopped and disabled on fresh installs and updates (an active or paused timer is stopped and disabled) and prints Next steps. To enable and start the timer during install, inspect the downloaded script and pass `--enable`.
+Get the expected digest from a trusted source, such as the project's release page. A checksum from the same untrusted mirror as the archive does not establish authenticity. The installer leaves the timer stopped and disabled on fresh installs and updates (an active or paused timer is stopped and disabled) and prints Next steps. It never enables the timer automatically.
 
 ### 2. Point tendpup at your workloads
 
@@ -128,45 +112,19 @@ A sync fetches the default branch and validates the layout before changing servi
 
 tendpup does not sandbox the workload repository beyond that fixed host-root denylist (which has no configuration knob), perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
 
-## Migration from quadletward
-
-This project was renamed from the previous GitHub account/repository
-(`quadletward`) to `mareastra/tendpup` (GitHub account and repository). For an
-existing installation:
-
-- Move `~/.config/quadletward/config.json` to `~/.config/tendpup/config.json`
-  manually, or let pyinfra write the new path. The runtime state directory is
-  new (`~/.local/state/tendpup`); a fresh sync rebuilds it.
-- `QUADLETWARD_VERSION` is no longer recognized; use `TENDPUP_VERSION` to pin
-  a release.
-- Previous releases carry `quadletward-*` asset names and are not
-  bootstrappable with the new installer. Use the latest release.
-- The installer detects a legacy `quadletward` binary, user units and mirror
-  and leaves them untouched by default, printing commands to remove them.
-  Pass `--remove-legacy` (after inspecting the downloaded script) to remove
-  those legacy files after a successful `tendpup` install; `~/.config/quadletward`
-  and `~/.local/state/quadletward` are always preserved. By default the new
-  `tendpup` timer is left stopped and disabled.
-
-**Disable the legacy `quadletward.timer` before enabling `tendpup.timer`.** If both timers are active, both binaries sync the same repository into different mirrors with no cross-binary lock; stop and disable the legacy timer first using the printed next steps, `--remove-legacy`, or `uninstall.sh`.
-
 ## Uninstall
 
 Run as the workload user:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/uninstall.sh | sh -s -- [--yes] [--purge]
+curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/uninstall.sh | sh
 ```
 
-By default the uninstaller removes the `tendpup` binary, user units, mirror,
-staging leftovers and any legacy `quadletward` equivalents, but keeps
-configuration and state under `~/.config/tendpup`, `~/.config/quadletward`,
-`~/.local/state/tendpup` and `~/.local/state/quadletward`, and prints Next
-steps with `rm -rf` commands for the directories that exist. Pass `--purge` to
-remove those directories too (it prints a confirmation). It prompts for
-confirmation; add `--yes` for a non-interactive one-shot (required when piped
-or stdin is not a terminal), which is handy on legacy hosts because the script
-also removes the legacy `quadletward` installation.
+The uninstaller removes the `tendpup` binary, user units, mirror and staging
+leftovers, but always keeps configuration and state under
+`~/.config/tendpup` and `~/.local/state/tendpup`. It prints Next steps with
+`rm -rf` commands for the directories that exist. It accepts no arguments and
+does not prompt for confirmation.
 
 ## Development
 
@@ -179,7 +137,7 @@ also removes the legacy `quadletward` installation.
 
 Local builds use `git describe --tags --always --dirty`, falling back to `dev` when Git cannot describe the source. Release tags use UTC calendar versions (`vYYYY.MM.DD.NN`), starting at `01` each day.
 
-Release checklist: bump the default `VERSION` in `deploy/install.sh` and the `EXPECTED_DEFAULT_VERSION` regression lock in `deploy/install_test.sh`, then tag and push the release. This README intentionally contains no current release tag. `make release VERSION=vYYYY.MM.DD.NN` refuses to build when the tag differs from the installer default or when `README.md` contains a digit-form release tag.
+Release checklist: bump the default `VERSION` in `deploy/install.sh` (the single source of truth for the release pin), then tag and push the release. `make release VERSION=vYYYY.MM.DD.NN` refuses to build when the tag differs from the installer default.
 
 ## License
 

@@ -6,8 +6,8 @@
 # Minimum version from go.mod (go 1.27.5).
 go = "1.27.5"
 # Required by check.sh (sh -n + bash -n + shellcheck on
-# deploy/install.sh, deploy/install_test.sh, deploy/uninstall.sh and
-# deploy/uninstall_test.sh).
+# deploy/install.sh, deploy/uninstall.sh, deploy/testlib.sh,
+# deploy/install_test.sh and deploy/uninstall_test.sh).
 shellcheck = "latest"
 
 # Mirror the Makefile's build flags so mise/go invocations outside

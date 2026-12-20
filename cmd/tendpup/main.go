@@ -35,10 +35,12 @@ func run(args []string) int {
 			}
 			return 0
 		case "version":
-			if path == "" {
-				fmt.Println("tendpup", version)
-				return 0
+			if path != "" {
+				fmt.Fprint(os.Stderr, usage)
+				return 2
 			}
+			fmt.Println("tendpup", version)
+			return 0
 		case "--help", "-h":
 			fmt.Print(usage)
 			return 0
