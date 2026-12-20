@@ -350,7 +350,10 @@ scenario_J() {
     setup inactive
     preinstall_old
     echo active > "$WORK/service-state"
-    FAKE_STOP_FAIL=tendpup.service run_install && fail "J: install should fail when tendpup.service will not stop"
+    OUT="$(FAKE_STOP_FAIL=tendpup.service FAKE_STOP_EXIT=1 FAKE_STOP_ERR="stop boom" run_install 2>&1)" && fail "J: install should fail when tendpup.service will not stop"
+    printf '%s' "$OUT" | grep -q "tendpup.service" || fail "J: failing unit missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "active" || fail "J: running state missing (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "stop boom" || fail "J: stop stderr missing (output: $OUT)"
     assert_contains "$BIN_DIR/tendpup" "tendpup old" "J: old binary preserved"
     assert_contains "$UNIT_DIR/tendpup.service" "old service" "J: old service preserved"
     PASS=$((PASS+1))
@@ -569,6 +572,116 @@ scenario_V() {
     PASS=$((PASS+1))
 }
 
+scenario_W() {
+    setup activating
+    preinstall_old
+    OUT="$(run_install 2>&1)" || fail "W: update with activating timer exit != 0"
+    assert_contains "$BIN_DIR/tendpup" "tendpup new" "W: new binary installed"
+    assert_contains "$LOG" "stop tendpup.timer" "W: activating timer drained"
+    assert_contains "$LOG" "start tendpup.timer" "W: activating timer treated as active and restarted"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "W: timer should be active after update"
+    printf '%s' "$OUT" | grep -q "restarted" || fail "W: restarted status missing (output: $OUT)"
+    PASS=$((PASS+1))
+}
+
+scenario_X() {
+    for spec in activating:timer activating:service reloading:service deactivating:timer; do
+        state="${spec%%:*}"
+        unit="${spec##*:}"
+        setup inactive
+        preinstall_old
+        if [ "$unit" = "timer" ]; then
+            echo "$state" > "$WORK/timer-state"
+        else
+            echo "$state" > "$WORK/service-state"
+        fi
+        OUT="$(FAKE_STOP_FAIL="tendpup.$unit" FAKE_STOP_EXIT=1 FAKE_STOP_ERR="stop boom" run_install 2>&1)" && fail "X: $unit $state should refuse to replace files"
+        printf '%s' "$OUT" | grep -q "tendpup.$unit" || fail "X: $unit $state unit missing (output: $OUT)"
+        printf '%s' "$OUT" | grep -q "$state" || fail "X: $unit $state state missing (output: $OUT)"
+        printf '%s' "$OUT" | grep -q "stop boom" || fail "X: $unit $state stop stderr missing (output: $OUT)"
+        assert_contains "$BIN_DIR/tendpup" "tendpup old" "X: $unit $state old binary preserved"
+        assert_contains "$UNIT_DIR/tendpup.service" "old service" "X: $unit $state old service preserved"
+        assert_contains "$UNIT_DIR/tendpup.timer" "old timer" "X: $unit $state old timer preserved"
+    done
+    PASS=$((PASS+1))
+}
+
+scenario_HOME_INVALID() {
+    setup inactive
+    preinstall_old
+    for mode in unset relative root; do
+        case "$mode" in
+            unset)
+                OUT="$(cd "$WORK/pkg" && env -u HOME ./install.sh 2>&1)" && fail "HOME $mode: install should fail"
+                printf '%s' "$OUT" | grep -q "HOME is not set" || fail "HOME $mode: refusal not reported (output: $OUT)"
+                ;;
+            relative)
+                OUT="$(cd "$WORK/pkg" && env HOME=relative ./install.sh 2>&1)" && fail "HOME $mode: install should fail"
+                printf '%s' "$OUT" | grep -q "HOME must be an absolute path" || fail "HOME $mode: refusal not reported (output: $OUT)"
+                ;;
+            root)
+                OUT="$(cd "$WORK/pkg" && env HOME=/ ./install.sh 2>&1)" && fail "HOME $mode: install should fail"
+                printf '%s' "$OUT" | grep -q "refusing to use HOME=/" || fail "HOME $mode: refusal not reported (output: $OUT)"
+                ;;
+        esac
+        assert_contains "$BIN_DIR/tendpup" "tendpup old" "HOME $mode: old binary preserved"
+        assert_contains "$UNIT_DIR/tendpup.service" "old service" "HOME $mode: old service preserved"
+        [ ! -s "$LOG" ] || fail "HOME $mode: must not call systemctl"
+        [ ! -e "$BIN_DIR/.tendpup-install.lock" ] || fail "HOME $mode: must not create lock"
+    done
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(cd "$WORK/cwd" && env -u HOME sh -s < "$WORK/bootstrap/install.sh" 2>&1)" && fail "HOME unset bootstrap: should fail"
+    [ ! -s "$CURL_LOG" ] || fail "HOME unset bootstrap: must not download"
+    assert_contains "$BIN_DIR/tendpup" "tendpup old" "HOME unset bootstrap: old binary preserved"
+    PASS=$((PASS+1))
+}
+
+scenario_UNAME_NOT_LINUX() {
+    setup inactive
+    preinstall_old
+    OUT="$(FAKE_UNAME_S=Darwin run_install 2>&1)" && fail "UNAME: Darwin install should fail"
+    printf '%s' "$OUT" | grep -q "unsupported operating system Darwin" || fail "UNAME: Darwin refusal not reported (output: $OUT)"
+    assert_contains "$BIN_DIR/tendpup" "tendpup old" "UNAME: old binary preserved"
+    assert_not_contains "$UNIT_DIR/tendpup.service" "tendpup new" "UNAME: old service preserved"
+    [ ! -s "$LOG" ] || fail "UNAME: must not call systemctl"
+    [ -z "$(find "$BIN_DIR" -maxdepth 1 \( -name '.tendpup-stage.*' -o -name '.tendpup-backup.*' \) -print)" ] || fail "UNAME: must refuse before staging"
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(FAKE_UNAME_S=Darwin run_bootstrap 2>&1)" && fail "UNAME: Darwin bootstrap should fail"
+    printf '%s' "$OUT" | grep -q "unsupported operating system Darwin" || fail "UNAME: Darwin bootstrap refusal not reported (output: $OUT)"
+    [ ! -s "$CURL_LOG" ] || fail "UNAME: Darwin bootstrap must not download"
+    assert_contains "$BIN_DIR/tendpup" "tendpup old" "UNAME: bootstrap old binary preserved"
+    PASS=$((PASS+1))
+}
+
+scenario_ROLLBACK_CP_FAIL() {
+    setup active
+    preinstall_old
+    REAL_CP="$(command -v cp)"
+    cat > "$FAKEBIN/cp" <<EOS
+#!/bin/bash
+last=""
+for arg in "\$@"; do last="\$arg"; done
+case "\$last" in
+    *.tmp-rollback)
+        printf 'partial' > "\$last"
+        exit 1
+        ;;
+esac
+exec "$REAL_CP" "\$@"
+EOS
+    chmod +x "$FAKEBIN/cp"
+    OUT="$(FAKE_RELOAD_EXIT=1 run_install 2>&1)" && fail "ROLLBACK_CP: install should fail when daemon-reload fails"
+    printf '%s' "$OUT" | grep -q "warning: could not restore" || fail "ROLLBACK_CP: cp failure warning missing (output: $OUT)"
+    assert_contains "$BIN_DIR/tendpup" "tendpup new" "ROLLBACK_CP: destination binary preserved"
+    assert_not_contains "$BIN_DIR/tendpup" "partial" "ROLLBACK_CP: binary not overwritten with partial tmp"
+    assert_not_contains "$UNIT_DIR/tendpup.service" "partial" "ROLLBACK_CP: service not overwritten with partial tmp"
+    assert_not_contains "$UNIT_DIR/tendpup.timer" "partial" "ROLLBACK_CP: timer not overwritten with partial tmp"
+    [ -z "$(find "$BIN_DIR" "$UNIT_DIR" -name '*.tmp-rollback' -print)" ] || fail "ROLLBACK_CP: tmp-rollback files not cleaned"
+    PASS=$((PASS+1))
+}
+
 # Table of scenarios: id | banner | function. Banner text is the
 # user-visible "=== <id>: <banner> ===" output; keep it stable.
 SCENARIOS=(
@@ -598,6 +711,11 @@ SCENARIOS=(
     "T|local payload works via sh install.sh|scenario_T"
     "U|sh ./install.sh in empty dir bootstraps pinned release|scenario_U"
     "V|units present without binary treated as fresh|scenario_V"
+    "W|update with activating timer treats it as active and restarts|scenario_W"
+    "X|running states with stop failure refuse preserving files|scenario_X"
+    "HOME|invalid HOME refused before any mutation|scenario_HOME_INVALID"
+    "UNAME|non-Linux uname refused before staging/bootstrap|scenario_UNAME_NOT_LINUX"
+    "CPFAIL|rollback cp failure preserves destination and cleans tmp|scenario_ROLLBACK_CP_FAIL"
 )
 export SCENARIOS
 

@@ -6,4 +6,5 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=240s
 ExecStart=%h/.local/bin/tendpup sync

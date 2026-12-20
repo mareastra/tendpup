@@ -156,6 +156,66 @@ scenario_U12() {
     PASS=$((PASS+1))
 }
 
+scenario_U13() {
+    setup
+    preinstall_tendpup
+    ( flock -n 9 || exit 99; : > "$WORK/lock-held"; sleep 5 ) 9>"$BIN_DIR/.tendpup-install.lock" &
+    HOLDER=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ -e "$WORK/lock-held" ] && break
+        sleep 0.1
+    done
+    [ -e "$WORK/lock-held" ] || fail "U13: could not pre-hold installer lock"
+    OUT="$(run_uninstall 2>&1)" && fail "U13: uninstall should fail while installer lock is held"
+    kill "$HOLDER" 2>/dev/null || true
+    wait "$HOLDER" 2>/dev/null || true
+    printf '%s' "$OUT" | grep -q "lock held" || fail "U13: lock refusal not reported (output: $OUT)"
+    [ -e "$BIN_DIR/tendpup" ] || fail "U13: binary must remain"
+    [ -e "$UNIT_DIR/tendpup.service" ] || fail "U13: service unit must remain"
+    [ -e "$UNIT_DIR/tendpup.timer" ] || fail "U13: timer unit must remain"
+    [ -e "$HOME_DIR/.config/containers/systemd/tendpup" ] || fail "U13: mirror must remain"
+    assert_not_contains "$LOG" "stop tendpup.timer" "U13: refusal must happen before stopping units"
+    PASS=$((PASS+1))
+}
+
+scenario_U14() {
+    for spec in activating:timer activating:service reloading:timer deactivating:service empty:timer; do
+        state="${spec%%:*}"
+        unit="${spec##*:}"
+        setup
+        preinstall_tendpup
+        if [ "$unit" = "timer" ]; then
+            if [ "$state" = "empty" ]; then
+                : > "$WORK/tendpup-timer-state"
+            else
+                echo "$state" > "$WORK/tendpup-timer-state"
+            fi
+            echo inactive > "$WORK/tendpup-service-state"
+        else
+            echo inactive > "$WORK/tendpup-timer-state"
+            echo "$state" > "$WORK/tendpup-service-state"
+        fi
+        OUT="$(FAKE_STOP_FAIL="tendpup.$unit" FAKE_STOP_EXIT=1 run_uninstall 2>&1)" && fail "U14: $unit $state should refuse to delete files"
+        printf '%s' "$OUT" | grep -q "tendpup.$unit is still ${state}" || fail "U14: $unit $state state missing (output: $OUT)"
+        [ -e "$BIN_DIR/tendpup" ] || fail "U14: $unit $state binary must not be deleted"
+        [ -e "$UNIT_DIR/tendpup.service" ] || fail "U14: $unit $state service must not be deleted"
+        [ -e "$UNIT_DIR/tendpup.timer" ] || fail "U14: $unit $state timer must not be deleted"
+        [ -e "$HOME_DIR/.config/containers/systemd/tendpup" ] || fail "U14: $unit $state mirror must not be deleted"
+    done
+    PASS=$((PASS+1))
+}
+
+scenario_U15() {
+    setup
+    preinstall_tendpup
+    MIRROR="$HOME_DIR/.config/containers/systemd/tendpup"
+    OUT="$(FAKE_RELOAD_CHECK_PATH="$MIRROR" run_uninstall 2>&1)" || fail "U15: uninstall exit != 0"
+    [ ! -e "$MIRROR" ] || fail "U15: mirror not removed"
+    assert_contains "$LOG" "daemon-reload" "U15: daemon-reload ran"
+    assert_contains "$LOG" "reload mirror absent" "U15: daemon-reload must run after mirror removal"
+    PASS=$((PASS+1))
+}
+
 # Table of scenarios: id | banner | function. Banner text is the
 # user-visible "=== <id>: <banner> ===" output; keep it stable.
 SCENARIOS=(
@@ -167,6 +227,9 @@ SCENARIOS=(
     "U8|non-tty stdin with no args proceeds and removes binary|scenario_U8"
     "U10|stuck timer refuses to delete files|scenario_U10"
     "U12|stuck service refuses to delete files|scenario_U12"
+    "U13|installer lock held refuses uninstall|scenario_U13"
+    "U14|running or empty unit states refuse to delete files|scenario_U14"
+    "U15|daemon-reload runs after mirror removal|scenario_U15"
 )
 export SCENARIOS
 

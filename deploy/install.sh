@@ -141,7 +141,25 @@ if [ "$(id -u)" = "0" ]; then
     exit 1
 fi
 
+if [ -z "${HOME:-}" ]; then
+    echo "install.sh: HOME is not set" >&2
+    exit 1
+fi
+case "$HOME" in
+    /*) ;;
+    *) echo "install.sh: HOME must be an absolute path: $HOME" >&2; exit 1 ;;
+esac
+if [ "$HOME" = "/" ]; then
+    echo "install.sh: refusing to use HOME=/" >&2
+    exit 1
+fi
+
 # --- Architecture, shared by bootstrap and local install ------------------
+OS="$(uname -s)"
+if [ "$OS" != "Linux" ]; then
+    echo "install.sh: unsupported operating system $OS (Linux required)" >&2
+    exit 1
+fi
 case "$(uname -m)" in
     x86_64) ARCH=amd64 ;;
     aarch64|arm64) ARCH=arm64 ;;
@@ -234,9 +252,13 @@ restore_file() {
     # Restore the backup, or remove the destination if there was
     # no previous file.
     if [ -f "$1" ]; then
-        cp "$1" "$2.tmp-rollback" || true
-        chmod "$3" "$2.tmp-rollback" 2>/dev/null || true
-        mv -f "$2.tmp-rollback" "$2" || true
+        if cp "$1" "$2.tmp-rollback"; then
+            chmod "$3" "$2.tmp-rollback" 2>/dev/null || true
+            mv -f "$2.tmp-rollback" "$2" || true
+        else
+            rm -f "$2.tmp-rollback"
+            echo "install.sh: warning: could not restore $2 from $1; preserving existing file" >&2
+        fi
     else
         rm -f "$2"
     fi
@@ -306,8 +328,9 @@ if [ "$EXISTING_INSTALL" = "1" ]; then
     PRIOR_TIMER_STATE="$(sys is-active tendpup.timer 2>/dev/null || true)"
     case "$PRIOR_TIMER_STATE" in
         "") echo "install.sh: could not determine prior timer state (systemctl error); refusing to install" >&2; exit 1 ;;
-        active) ;;
-        *) PRIOR_TIMER_STATE="inactive" ;;
+        active|activating|reloading|deactivating) PRIOR_TIMER_STATE="active" ;;
+        inactive|failed|unknown) PRIOR_TIMER_STATE="inactive" ;;
+        *) echo "install.sh: unexpected prior timer state: $PRIOR_TIMER_STATE; refusing to install" >&2; exit 1 ;;
     esac
 fi
 
@@ -322,16 +345,29 @@ ROLLOUT_STARTED=1
 # cannot run against a half-replaced binary/units. Fresh installs never
 # stop the timer.
 if [ "$EXISTING_INSTALL" = "1" ]; then
-    sys stop tendpup.timer 2>/dev/null || true
-    sys stop tendpup.service 2>/dev/null || true
-    # Drain check: `stop` failures are tolerated above only for
-    # not-loaded units; a still-active unit means a sync may be running
-    # against the binary/units about to be replaced.
     for unit in tendpup.timer tendpup.service; do
-        if [ "$(sys is-active "$unit" 2>/dev/null || true)" = "active" ]; then
-            echo "install.sh: $unit still active after stop; refusing to replace files under a running sync" >&2
-            exit 1
+        if sys stop "$unit" >/dev/null 2>"$STAGE_DIR/stop-${unit}.err"; then
+            : > "$STAGE_DIR/stop-${unit}.ok"
         fi
+    done
+    # Drain check: a stop failure is tolerated only when the unit is already
+    # safely stopped (inactive|failed|unknown). Running states, empty or
+    # unexpected states mean a sync may be running against files about to be
+    # replaced, so refuse with the observed state and stop stderr.
+    for unit in tendpup.timer tendpup.service; do
+        state="$(sys is-active "$unit" 2>/dev/null || true)"
+        case "$state" in
+            inactive|failed|unknown) ;;
+            *)
+                stop_err="$(cat "$STAGE_DIR/stop-${unit}.err" 2>/dev/null || true)"
+                if [ ! -f "$STAGE_DIR/stop-${unit}.ok" ]; then
+                    echo "install.sh: $unit still ${state:-empty} after stop (stop failed: ${stop_err:-no stderr}); refusing to replace files under a running sync" >&2
+                else
+                    echo "install.sh: $unit still ${state:-empty} after stop; refusing to replace files under a running sync" >&2
+                fi
+                exit 1
+                ;;
+        esac
     done
 fi
 

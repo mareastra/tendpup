@@ -4,6 +4,7 @@ package git
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Repo is the path to tendpup's bare object store.
@@ -25,15 +27,51 @@ const (
 	ModeExec = "100755"
 )
 
-func run(args ...string) ([]byte, error) {
-	cmd := exec.Command("git", args...)
+var (
+	fetchTimeout = 60 * time.Second
+	localTimeout = 15 * time.Second
+)
+
+// subcommand returns the Git subcommand from args, skipping options and the
+// value of --git-dir, so diagnostics never echo remotes or other arguments.
+func subcommand(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--git-dir" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+func runTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	// Git diagnostics can contain credentials from the URL or transport.
-	return cmd.Output()
+	out, err := cmd.Output()
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("git %s timeout after %s: %w", subcommand(args), timeout, context.DeadlineExceeded)
+	}
+	return out, err
+}
+
+func run(args ...string) ([]byte, error) {
+	return runTimeout(localTimeout, args...)
 }
 
 func (r Repo) git(args ...string) ([]byte, error) {
 	return run(append([]string{"--git-dir", string(r)}, args...)...)
+}
+
+func (r Repo) gitTimeout(timeout time.Duration, args ...string) ([]byte, error) {
+	return runTimeout(timeout, append([]string{"--git-dir", string(r)}, args...)...)
 }
 
 func exitedWith(err error, code int) bool {
@@ -50,7 +88,7 @@ func (r Repo) Fetch(remote string) (string, error) {
 		return "", err
 	}
 	// Fetch HEAD itself every time: the remote may change its default branch.
-	if _, err := r.git("fetch", "--no-tags", "--", remote, "HEAD"); err != nil {
+	if _, err := r.gitTimeout(fetchTimeout, "fetch", "--no-tags", "--", remote, "HEAD"); err != nil {
 		return "", fmt.Errorf("git fetch default branch: %w", err)
 	}
 	out, err := r.git("rev-parse", "--verify", "FETCH_HEAD^{commit}")

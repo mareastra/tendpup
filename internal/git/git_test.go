@@ -2,11 +2,14 @@
 package git
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func must(t *testing.T, dir string, args ...string) string {
@@ -67,5 +70,42 @@ func TestObjectExists(t *testing.T) {
 	}
 	if _, err := (Repo(filepath.Join(t.TempDir(), "missing"))).ObjectExists("not-a-hash", "commit"); err == nil {
 		t.Fatal("malformed ID hid missing repo")
+	}
+}
+
+func TestTimeouts(t *testing.T) {
+	bin := t.TempDir()
+	script := filepath.Join(bin, "git")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	oldFetch, oldLocal := fetchTimeout, localTimeout
+	fetchTimeout, localTimeout = 100*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() {
+		fetchTimeout, localTimeout = oldFetch, oldLocal
+	})
+
+	start := time.Now()
+	if _, err := run("status"); err == nil || !strings.Contains(err.Error(), "timeout") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("local op error = %v, want timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("local op timeout took %s", elapsed)
+	}
+
+	start = time.Now()
+	fetchErr := func() error {
+		_, err := (Repo(t.TempDir())).Fetch("https://user:secret-token@example.invalid/repo")
+		return err
+	}()
+	if fetchErr == nil || !strings.Contains(fetchErr.Error(), "timeout") || !errors.Is(fetchErr, context.DeadlineExceeded) {
+		t.Fatalf("fetch error = %v, want timeout", fetchErr)
+	}
+	if strings.Contains(fetchErr.Error(), "secret-token") {
+		t.Fatalf("fetch timeout error leaked credentials: %v", fetchErr)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("fetch timeout took %s", elapsed)
 	}
 }

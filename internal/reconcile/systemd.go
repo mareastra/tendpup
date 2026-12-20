@@ -3,6 +3,8 @@ package reconcile
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,11 +13,29 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 )
+
+var commandTimeout = 15 * time.Second
+
+var systemQuadletRoots = []string{
+	"/etc/containers/systemd/users",
+	"/usr/share/containers/systemd/users",
+}
 
 type status struct {
 	source string
 	active bool
+}
+
+func isActiveState(state string) bool {
+	switch state {
+	case "active", "activating", "reloading", "deactivating":
+		return true
+	}
+	return false
 }
 
 type manager interface {
@@ -45,7 +65,7 @@ func (systemd) checkNative(names map[string]bool) error {
 	if len(names) == 0 {
 		return nil
 	}
-	out, err := exec.Command("systemd-analyze", "--user", "unit-paths").Output()
+	out, err := commandOutput("systemd-analyze", "--user", "unit-paths")
 	if err != nil {
 		return fmt.Errorf("discover user unit paths: %w", err)
 	}
@@ -69,7 +89,7 @@ func (systemd) checkNative(names map[string]bool) error {
 }
 
 func (systemd) inspect(unit string) (status, error) {
-	out, err := exec.Command("systemctl", "--user", "show", "--property=LoadState,ActiveState,SourcePath,FragmentPath", "--", unit).Output()
+	out, err := commandOutput("systemctl", "--user", "show", "--property=LoadState,ActiveState,SourcePath,FragmentPath", "--", unit)
 	props := map[string]string{}
 	for _, line := range strings.Split(string(out), "\n") {
 		k, v, ok := strings.Cut(line, "=")
@@ -93,7 +113,7 @@ func (systemd) inspect(unit string) (status, error) {
 	source := props["SourcePath"]
 	if isGeneratorDir(filepath.Dir(props["FragmentPath"])) {
 		if source != "" {
-			return status{source, props["ActiveState"] == "active"}, nil
+			return status{source, isActiveState(props["ActiveState"])}, nil
 		}
 	}
 	return status{}, fmt.Errorf("%s conflicts with existing service %q", unit, props["FragmentPath"])
@@ -101,18 +121,147 @@ func (systemd) inspect(unit string) (status, error) {
 
 func (systemd) action(verb string, units ...string) error {
 	args := append([]string{"--user", verb, "--"}, units...)
-	if err := exec.Command("systemctl", args...).Run(); err != nil {
-		return fmt.Errorf("systemctl --user %s %s: %w", verb, strings.Join(units, " "), err)
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return nil
 	}
-	return nil
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("timeout after %s: %w", commandTimeout, context.DeadlineExceeded)
+	}
+	if msg := sanitizeStderr(stderr.String()); msg != "" {
+		return fmt.Errorf("systemctl --user %s %s: %s: %w", verb, strings.Join(units, " "), msg, err)
+	}
+	return fmt.Errorf("systemctl --user %s %s: %w", verb, strings.Join(units, " "), err)
+}
+
+func commandOutput(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).Output()
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return out, fmt.Errorf("%s timeout after %s: %w", name, commandTimeout, context.DeadlineExceeded)
+	}
+	return out, err
+}
+
+func stripANSI(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != 0x1b {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		i++
+		if i >= len(s) {
+			break
+		}
+		switch s[i] {
+		case '[':
+			i++
+			for i < len(s) && (s[i] < 0x40 || s[i] > 0x7e) {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		case ']':
+			i++
+			for i < len(s) {
+				if s[i] == 0x07 {
+					i++
+					break
+				}
+				if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+					i += 2
+					break
+				}
+				i++
+			}
+		default:
+			if s[i] >= 0x20 && s[i] <= 0x2f {
+				for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+					i++
+				}
+				if i < len(s) {
+					i++
+				}
+			} else {
+				i++
+			}
+		}
+	}
+	return b.String()
+}
+
+func sanitizeStderr(raw string) string {
+	s := stripANSI(raw)
+	var b strings.Builder
+	space := false
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if b.Len() > 0 {
+				space = true
+			}
+			continue
+		}
+		if space {
+			b.WriteByte(' ')
+			space = false
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	const maxStderrBytes = 512
+	if len(out) > maxStderrBytes {
+		out = out[:maxStderrBytes]
+		for len(out) > 0 && !utf8.ValidString(out) {
+			out = out[:len(out)-1]
+		}
+	}
+	return out
 }
 
 func quadletRoots(home string) []string {
-	roots := []string{filepath.Join(home, ".config/containers/systemd")}
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(configHome) {
+		configHome = filepath.Join(home, ".config")
+	}
+	roots := []string{filepath.Join(configHome, "containers/systemd")}
 	if runtime := os.Getenv("XDG_RUNTIME_DIR"); runtime != "" {
 		roots = append(roots, filepath.Join(runtime, "containers/systemd"))
 	}
-	return append(roots, "/etc/containers/systemd/users", "/usr/share/containers/systemd/users")
+	return append(roots, systemQuadletRoots...)
+}
+
+func isSystemRoot(path string) bool {
+	clean := filepath.Clean(path)
+	for _, root := range systemQuadletRoots {
+		root = filepath.Clean(root)
+		if clean == root || strings.HasPrefix(clean, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSystemRootDir(path string) bool {
+	clean := filepath.Clean(path)
+	for _, root := range systemQuadletRoots {
+		if clean == filepath.Clean(root) {
+			return true
+		}
+	}
+	return false
+}
+
+func skipPermission(path string, err error) bool {
+	return errors.Is(err, fs.ErrPermission) && isSystemRoot(path)
 }
 
 // The manager sees only the winning (already generated) unit. Look at
@@ -128,6 +277,9 @@ func checkExternal(roots []string, owned string, names map[string]bool) error {
 	walk = func(dir string, uidRoot bool) error {
 		real, err := filepath.EvalSymlinks(dir)
 		if err != nil {
+			if skipPermission(dir, err) {
+				return nil
+			}
 			return err
 		}
 		if ancestors[real] {
@@ -137,6 +289,9 @@ func checkExternal(roots []string, owned string, names map[string]bool) error {
 		defer delete(ancestors, real)
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			if skipPermission(dir, err) {
+				return nil
+			}
 			return err
 		}
 		for _, d := range entries {
@@ -154,6 +309,9 @@ func checkExternal(roots []string, owned string, names map[string]bool) error {
 				continue
 			}
 			if err != nil {
+				if skipPermission(path, err) {
+					continue
+				}
 				return err
 			}
 			if info.IsDir() {
@@ -173,6 +331,9 @@ func checkExternal(roots []string, owned string, names map[string]bool) error {
 				return fmt.Errorf("not a regular Quadlet: %q", path)
 			}
 			if err := checkExternalNames(path, names); err != nil {
+				if skipPermission(path, err) {
+					continue
+				}
 				return err
 			}
 		}
@@ -182,9 +343,12 @@ func checkExternal(roots []string, owned string, names map[string]bool) error {
 		if _, err := os.Stat(root); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
+			if skipPermission(root, err) {
+				continue
+			}
 			return err
 		}
-		if err := walk(root, root == "/etc/containers/systemd/users" || root == "/usr/share/containers/systemd/users"); err != nil {
+		if err := walk(root, isSystemRootDir(root)); err != nil {
 			return err
 		}
 	}

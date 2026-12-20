@@ -177,7 +177,10 @@ func compare(root string, want *snapshot, previous []git.Entry, applied map[stri
 	p := &plan{changed: map[string]bool{}, units: map[string]bool{}}
 	for _, e := range previous {
 		if filepath.Ext(e.Path) == ".container" && filepath.Dir(e.Path) == groupOf(e.Path) && e.Mode != git.ModeDir {
-			p.units[serviceFor(e.Path)] = true
+			unit := serviceFor(e.Path)
+			if len(unit) <= 255 && serviceStem.MatchString(strings.TrimSuffix(unit, ".service")) {
+				p.units[unit] = true
+			}
 		}
 	}
 	for group, id := range want.groups {
@@ -210,10 +213,9 @@ func compare(root string, want *snapshot, previous []git.Entry, applied map[stri
 		}
 		if !d.IsDir() && filepath.Ext(name) == ".container" {
 			unit := serviceFor(name)
-			if !serviceStem.MatchString(strings.TrimSuffix(unit, ".service")) {
-				return fmt.Errorf("unsupported installed unit %q", name)
+			if len(unit) <= 255 && serviceStem.MatchString(strings.TrimSuffix(unit, ".service")) {
+				p.units[unit] = true
 			}
-			p.units[unit] = true
 		}
 		f, ok := want.files[name]
 		if !ok || f.mode.IsDir() != d.IsDir() || isSpecialEntry(d) {

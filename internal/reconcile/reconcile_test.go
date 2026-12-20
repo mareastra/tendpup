@@ -420,3 +420,29 @@ func TestDenylistRejectsBeforeMutation(t *testing.T) {
 		t.Fatalf("denied container mutated deployment: %v", err)
 	}
 }
+
+func TestChangedRunningGroupRestarts(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "app/web.container"), "[Container]\nImage=localhost/test\n")
+	s.commit()
+	s.sync("daemon-reload", "start web.service")
+	write(t, filepath.Join(root, "app/web.container"), "[Container]\nImage=localhost/other\n")
+	s.commit()
+	s.sync("daemon-reload", "restart web.service")
+}
+
+func TestInvalidInstalledStemRemoved(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "app/web.container"), "[Container]\nImage=localhost/test\n")
+	s.commit()
+	s.sync("daemon-reload", "start web.service")
+	bad := filepath.Join(s.e.owned, "app/bad!.container")
+	write(t, bad, "[Container]\n")
+	s.sync("daemon-reload", "restart web.service")
+	if _, err := os.Stat(bad); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("invalid installed stem not removed: %v", err)
+	}
+	s.sync()
+}

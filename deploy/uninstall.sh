@@ -61,25 +61,41 @@ remove_dir() {
     fi
 }
 
+# Acquire the installer lock before stopping/deleting anything, matching
+# install.sh. If BIN_DIR is absent there is nothing installed; skip the lock
+# so the idempotent nothing-installed path works.
+if [ -d "$BIN_DIR" ]; then
+    command -v flock >/dev/null 2>&1 || { echo "uninstall.sh: flock not found; refusing to run without locking" >&2; exit 1; }
+    exec 9>>"$BIN_DIR/.tendpup-install.lock"
+    if ! flock -n 9; then
+        echo "uninstall.sh: another install or uninstall is in progress (lock held); refusing to run concurrently" >&2
+        exit 1
+    fi
+fi
+
 # Stop and disable units; absent/not-loaded units are fine.
 for unit in tendpup.timer tendpup.service; do
     sys stop "$unit" 2>/dev/null || true
     sys disable "$unit" 2>/dev/null || true
 done
 
-# Fail closed before deleting anything if any unit is still active.
+# Fail closed before deleting anything if any unit is running or its state
+# is empty/unexpected. Stop failures are tolerated only for inactive|failed|
+# unknown (not loaded or already stopped).
 for unit in tendpup.timer tendpup.service; do
     state="$(sys is-active "$unit" 2>/dev/null || true)"
-    if [ "$state" = "active" ]; then
-        echo "uninstall.sh: $unit is still active after stop; refusing to delete files" >&2
-        exit 1
-    fi
+    case "$state" in
+        inactive|failed|unknown) ;;
+        *)
+            echo "uninstall.sh: $unit is still ${state:-empty} after stop; refusing to delete files" >&2
+            exit 1
+            ;;
+    esac
 done
 
 for unit in tendpup.timer tendpup.service; do
     remove_file "$UNIT_DIR/$unit"
 done
-sys daemon-reload 2>/dev/null || true
 
 remove_file "$BIN_DIR/tendpup"
 # Lock file and staging/backup directories in ~/.local/bin.
@@ -89,9 +105,8 @@ for path in "$BIN_DIR"/.tendpup-*; do
         echo "uninstall.sh: removed $path"
     fi
 done
-
 remove_dir "$MIRROR_ROOT/tendpup"
-
+sys daemon-reload 2>/dev/null || true
 echo "uninstall.sh: configuration and state preserved:"
 for path in "$HOME/.config/tendpup" "$HOME/.local/state/tendpup"; do
     if [ -e "$path" ] || [ -L "$path" ]; then

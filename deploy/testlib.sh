@@ -28,10 +28,10 @@ EOS
 }
 
 make_fake_uname() {
-    # Fake uname: honours FAKE_UNAME_M.
+    # Fake uname: honours FAKE_UNAME_M and FAKE_UNAME_S.
     cat > "$FAKEBIN/uname" <<'EOS'
 #!/bin/bash
-if [ "${1:-}" = "-m" ]; then echo "${FAKE_UNAME_M:-x86_64}"; else echo "fake-uname $*"; fi
+if [ "${1:-}" = "-m" ]; then echo "${FAKE_UNAME_M:-x86_64}"; elif [ "${1:-}" = "-s" ]; then echo "${FAKE_UNAME_S:-Linux}"; else echo "fake-uname $*"; fi
 EOS
     chmod +x "$FAKEBIN/uname"
 }
@@ -78,10 +78,11 @@ EOS
 
 make_fake_systemctl() {
     # Fake systemctl: logs argv to $LOG; is-active reads the per-unit state
-    # files (FAKE_TIMER_STATE/FAKE_SERVICE_STATE) and exits 0 for active and 1
-    # for inactive; daemon-reload honours FAKE_RELOAD_EXIT; enable --now,
-    # start and stop update the matching state file unless FAKE_STOP_FAIL
-    # names the unit being stopped. Unknown is-active units report inactive.
+    # files (FAKE_TIMER_STATE/FAKE_SERVICE_STATE) and exits 0 for running
+    # states (active|activating|reloading|deactivating) and 1 otherwise;
+    # daemon-reload honours FAKE_RELOAD_EXIT and FAKE_RELOAD_CHECK_PATH;
+    # enable --now, start and stop update the matching state file unless
+    # FAKE_STOP_FAIL names the unit or FAKE_STOP_EXIT fails the stop.
     cat > "$FAKEBIN/systemctl" <<'EOS'
 #!/bin/bash
 echo "systemctl $*" >> "$LOG"
@@ -93,12 +94,20 @@ case "$*" in
             *) STATE="inactive";;
         esac
         echo "$STATE"
-        if [ "$STATE" = "active" ]; then
-            exit 0
-        fi
+        case "$STATE" in
+            active|activating|reloading|deactivating) exit 0 ;;
+        esac
         exit 1
         ;;
-    *"daemon-reload"*) exit "${FAKE_RELOAD_EXIT:-0}" ;;
+    *"daemon-reload"*)
+        if [ -n "${FAKE_RELOAD_CHECK_PATH:-}" ]; then
+            if [ -e "$FAKE_RELOAD_CHECK_PATH" ]; then
+                echo "reload mirror exists" >> "$LOG"
+            else
+                echo "reload mirror absent" >> "$LOG"
+            fi
+        fi
+        exit "${FAKE_RELOAD_EXIT:-0}" ;;
     *"enable --now"*)
         case "$*" in
             *tendpup.timer*) echo active > "$FAKE_TIMER_STATE";;
@@ -113,13 +122,22 @@ case "$*" in
         esac
         ;;
     *" stop "*)
+        if [ -n "${FAKE_STOP_EXIT:-}" ] && [ "${FAKE_STOP_EXIT:-0}" != "0" ]; then
+            echo "${FAKE_STOP_ERR:-fake systemctl: stop failed}" >&2
+            exit "$FAKE_STOP_EXIT"
+        fi
+        STOP_FAILED=0
         case "$*" in
             *tendpup.service*)
-                [ "${FAKE_STOP_FAIL:-}" = "tendpup.service" ] || echo inactive > "$FAKE_SERVICE_STATE";;
+                if [ "${FAKE_STOP_FAIL:-}" = "tendpup.service" ]; then STOP_FAILED=1; else echo inactive > "$FAKE_SERVICE_STATE"; fi;;
             *tendpup.timer*)
-                [ "${FAKE_STOP_FAIL:-}" = "tendpup.timer" ] || echo inactive > "$FAKE_TIMER_STATE";;
+                if [ "${FAKE_STOP_FAIL:-}" = "tendpup.timer" ]; then STOP_FAILED=1; else echo inactive > "$FAKE_TIMER_STATE"; fi;;
             *) ;;
         esac
+        if [ "$STOP_FAILED" = "1" ]; then
+            echo "${FAKE_STOP_ERR:-fake systemctl: stop failed}" >&2
+            exit 1
+        fi
         ;;
     *" disable "*)
         ;;
@@ -165,7 +183,7 @@ setup_scenario() {
     make_fake_uname
     make_fake_id
     make_fake_curl
-    export FAKE_RELOAD_EXIT=0 FAKE_UNAME_M=x86_64
+    export FAKE_RELOAD_EXIT=0 FAKE_UNAME_M=x86_64 FAKE_UNAME_S=Linux
 }
 
 run_scenarios() {

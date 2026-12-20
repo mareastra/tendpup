@@ -2,10 +2,14 @@
 package reconcile
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode"
 )
 
 func TestSystemdInspect(t *testing.T) {
@@ -46,6 +50,30 @@ func TestSystemdInspect(t *testing.T) {
 			want:   status{source: source, active: true},
 		},
 		{
+			name:   "loaded generator activating",
+			output: "LoadState=loaded\nActiveState=activating\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
+			exit:   "0",
+			want:   status{source: source, active: true},
+		},
+		{
+			name:   "loaded generator reloading",
+			output: "LoadState=loaded\nActiveState=reloading\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
+			exit:   "0",
+			want:   status{source: source, active: true},
+		},
+		{
+			name:   "loaded generator deactivating",
+			output: "LoadState=loaded\nActiveState=deactivating\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
+			exit:   "0",
+			want:   status{source: source, active: true},
+		},
+		{
+			name:   "loaded generator failed",
+			output: "LoadState=loaded\nActiveState=failed\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
+			exit:   "0",
+			want:   status{source: source, active: false},
+		},
+		{
 			name:    "loaded native conflict",
 			output:  "LoadState=loaded\nActiveState=inactive\nSourcePath=/home/u/.config/containers/systemd/web.container\nFragmentPath=/home/u/.config/systemd/user/web.service\n",
 			exit:    "0",
@@ -67,6 +95,143 @@ func TestSystemdInspect(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("inspect = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestQuadletRootsXDGConfigHome(t *testing.T) {
+	home := "/home/u"
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	for _, tc := range []struct {
+		name, xdg, want string
+	}{
+		{"absolute", "/custom/config", "/custom/config/containers/systemd"},
+		{"unset", "", home + "/.config/containers/systemd"},
+		{"relative-fallback", "relative/config", home + "/.config/containers/systemd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_CONFIG_HOME", tc.xdg)
+			roots := quadletRoots(home)
+			if roots[0] != tc.want {
+				t.Fatalf("roots[0] = %q, want %q", roots[0], tc.want)
+			}
+			if len(roots) != 3 || roots[1] != "/etc/containers/systemd/users" || roots[2] != "/usr/share/containers/systemd/users" {
+				t.Fatalf("system roots changed: %q", roots)
+			}
+		})
+	}
+}
+
+func TestCheckExternalPermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission checks are meaningless as root")
+	}
+	oldRoots := systemQuadletRoots
+	t.Cleanup(func() { systemQuadletRoots = oldRoots })
+	names := map[string]bool{"web.service": true}
+	owned := "/nonexistent/tendpup"
+
+	t.Run("unreadable system root skipped", func(t *testing.T) {
+		root := t.TempDir()
+		systemQuadletRoots = []string{root}
+		if err := os.Chmod(root, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(root, 0o755)
+		if err := checkExternal([]string{root}, owned, names); err != nil {
+			t.Fatalf("unreadable system root: %v", err)
+		}
+	})
+
+	t.Run("unreadable system subdir skipped", func(t *testing.T) {
+		root := t.TempDir()
+		systemQuadletRoots = []string{root}
+		locked := filepath.Join(root, "locked")
+		if err := os.Mkdir(locked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(locked, 0o755)
+		if err := checkExternal([]string{root}, owned, names); err != nil {
+			t.Fatalf("unreadable system subdir: %v", err)
+		}
+	})
+
+	t.Run("unreadable user root errors", func(t *testing.T) {
+		root := t.TempDir()
+		systemQuadletRoots = []string{"/etc/containers/systemd/users", "/usr/share/containers/systemd/users"}
+		if err := os.Chmod(root, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(root, 0o755)
+		err := checkExternal([]string{root}, owned, names)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("unreadable user root error = %v, want permission error", err)
+		}
+	})
+}
+
+func TestActionSanitizesStderr(t *testing.T) {
+	bin := t.TempDir()
+	script := filepath.Join(bin, "systemctl")
+	write(t, script, "#!/bin/sh\nprintf '%s' \"$SYSTEMCTL_ERR\" >&2\nexit \"${SYSTEMCTL_EXIT:-0}\"\n")
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("SYSTEMCTL_EXIT", "1")
+	t.Setenv("SYSTEMCTL_ERR", "\x1b[31mboom\x1b[0m\nline\t\x01end")
+
+	err := (systemd{}).action("start", "web.service")
+	if err == nil {
+		t.Fatal("action succeeded, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "systemctl --user start web.service") {
+		t.Fatalf("missing verb/unit context: %q", msg)
+	}
+	if !strings.Contains(msg, "boom line end") {
+		t.Fatalf("sanitized stderr missing: %q", msg)
+	}
+	if strings.ContainsRune(msg, 0x1b) || strings.ContainsRune(msg, '\n') || strings.IndexFunc(msg, unicode.IsControl) >= 0 {
+		t.Fatalf("error contains raw control characters: %q", msg)
+	}
+}
+
+func TestSystemdTimeout(t *testing.T) {
+	bin := t.TempDir()
+	for _, name := range []string{"systemctl", "systemd-analyze"} {
+		path := filepath.Join(bin, name)
+		write(t, path, "#!/bin/sh\nexec sleep 5\n")
+		if err := os.Chmod(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	oldTimeout := commandTimeout
+	commandTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { commandTimeout = oldTimeout })
+
+	checks := []struct {
+		name string
+		fn   func() error
+	}{
+		{"inspect", func() error { _, err := (systemd{}).inspect("web.service"); return err }},
+		{"action", func() error { return (systemd{}).action("start", "web.service") }},
+		{"checkNative", func() error { return (systemd{}).checkNative(map[string]bool{"web.service": true}) }},
+	}
+	for _, tc := range checks {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			err := tc.fn()
+			if err == nil || !strings.Contains(err.Error(), "timeout") || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s error = %v, want timeout", tc.name, err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("%s timeout took %s", tc.name, elapsed)
 			}
 		})
 	}
