@@ -1,3 +1,3 @@
-module quadletward
+module tendpup
 
 go 1.27.5

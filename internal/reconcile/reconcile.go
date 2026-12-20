@@ -11,8 +11,8 @@ import (
 	"strings"
 	"syscall"
 
-	"quadletward/internal/config"
-	"quadletward/internal/git"
+	"tendpup/internal/config"
+	"tendpup/internal/git"
 )
 
 type engine struct {
@@ -30,8 +30,8 @@ func Sync(cfg config.Config, log io.Writer) error {
 	}
 	roots := quadletRoots(home)
 	e := engine{
-		state:   filepath.Join(home, ".local/state/quadletward"),
-		owned:   filepath.Join(roots[0], "quadletward"),
+		state:   filepath.Join(home, ".local/state/tendpup"),
+		owned:   filepath.Join(roots[0], "tendpup"),
 		search:  roots,
 		manager: systemd{},
 		log:     log,
@@ -162,8 +162,10 @@ func (e engine) sync(cfg config.Config) error {
 	live := make(map[string]status, len(all))
 	reload := len(p.changed) != 0
 	for _, unit := range keys(all) {
-		if unit == "quadletward.service" {
-			return fmt.Errorf("%s is reserved for quadletward", unit)
+		// Reserve both our own unit and the legacy quadletward.service name
+		// (transition).
+		if unit == "tendpup.service" || unit == "quadletward.service" {
+			return fmt.Errorf("%s is reserved for tendpup", unit)
 		}
 		st, err := e.manager.inspect(unit)
 		if err != nil {

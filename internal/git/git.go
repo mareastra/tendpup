@@ -13,10 +13,10 @@ import (
 	"strings"
 )
 
-// Repo is the path to quadletward's bare object store.
+// Repo is the path to tendpup's bare object store.
 type Repo string
 
-const success = "refs/quadletward/last-success"
+const success = "refs/tendpup/last-success"
 
 func run(args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)

@@ -1,22 +1,22 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# quadletward install.sh — manual operator install/update.
+# tendpup install.sh — manual operator install/update.
 # Verifies SHA256SUMS, installs the binary + units. Fresh installs leave
 # the timer stopped and disabled; updates preserve the prior timer state.
 # No self-update: re-running this script is the update path.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh | sh
 #   ./install.sh                 (from an extracted release directory)
 #   ./install.sh --help
-#   QUADLETWARD_VERSION=vYYYY.MM.DD.NN overrides the pinned default
+#   TENDPUP_VERSION=vYYYY.MM.DD.NN overrides the pinned default
 #   release tag when bootstrapping (not a local payload install).
 #
 # Mode selection:
 #   Local payload mode is an internal mechanism used by the bootstrap
 #   re-exec and the manual verified-extracted-release flow. It is used
 #   only when invoked as `install.sh` (e.g. ./install.sh or `sh install.sh`)
-#   with all five release payload files beside it. If invoked as install.sh
+#   with all six release payload files beside it. If invoked as install.sh
 #   with none of those files present (e.g. downloaded and run in an empty
 #   directory), or invoked any other way (e.g. curl | sh), it bootstraps
 #   the pinned release. A partial payload beside install.sh is refused
@@ -26,7 +26,7 @@
 #   the timer's prior active or paused state.
 #   Unknown arguments are rejected before any check or install runs.
 # Installer safety:
-#  1. SHA256SUMS must list exactly the five payload files (no
+#  1. SHA256SUMS must list exactly the six payload files (no
 #     omissions/extras) and verify first (integrity, not authenticity).
 #  2. Architecture mapping verified before replacing anything.
 #  3. Payloads are staged in a temp dir; the staged copies are
@@ -44,7 +44,7 @@
 #     file on the same filesystem), never by writing in place.
 set -eu
 
-VERSION="${QUADLETWARD_VERSION:-v2026.12.20.01}"
+VERSION="${TENDPUP_VERSION:-v2026.12.20.02}"
 
 # Single systemctl --user entry point (preserves argv exactly).
 sys() {
@@ -83,18 +83,18 @@ bootstrap() {
     case "$VERSION" in
         v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]) ;;
         *)
-            echo "install.sh: invalid QUADLETWARD_VERSION: $VERSION (expected vYYYY.MM.DD.NN)" >&2
+            echo "install.sh: invalid TENDPUP_VERSION: $VERSION (expected vYYYY.MM.DD.NN)" >&2
             exit 1
             ;;
     esac
-    echo "install.sh: bootstrapping quadletward $VERSION (linux-$ARCH)"
-    BOOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quadletward-install.XXXXXX")"
+    echo "install.sh: bootstrapping tendpup $VERSION (linux-$ARCH)"
+    BOOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tendpup-install.XXXXXX")"
     trap bootstrap_cleanup EXIT
     trap 'bootstrap_signal 130' INT
     trap 'bootstrap_signal 143' TERM
     trap 'bootstrap_signal 129' HUP
-    base="https://github.com/zero-drift-ops/quadletward/releases/download/$VERSION"
-    tarball="quadletward-$VERSION-linux-$ARCH.tar.gz"
+    base="https://github.com/mareastra/tendpup/releases/download/$VERSION"
+    tarball="tendpup-$VERSION-linux-$ARCH.tar.gz"
     if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$BOOT_DIR/$tarball" "$base/$tarball"; then
         echo "install.sh: failed to download $base/$tarball" >&2
         exit 1
@@ -121,8 +121,8 @@ bootstrap() {
         echo "install.sh: failed to extract $tarball" >&2
         exit 1
     fi
-    extracted="$BOOT_DIR/quadletward-$VERSION-linux-$ARCH"
-    for f in install.sh quadletward quadletward.service quadletward.timer config.json.example SHA256SUMS; do
+    extracted="$BOOT_DIR/tendpup-$VERSION-linux-$ARCH"
+    for f in config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh SHA256SUMS; do
         if [ ! -f "$extracted/$f" ]; then
             echo "install.sh: extracted release payload missing $f" >&2
             exit 1
@@ -132,7 +132,7 @@ bootstrap() {
     # and lets us kill the direct child before EXIT cleanup removes BOOT_DIR.
     # Assumes the signal is sent to this process; a grandchild can outlive
     # the killed child unless the whole process group is signalled.
-    QUADLETWARD_BOOTSTRAPPED=1 sh "$extracted/install.sh" "$@" &
+    TENDPUP_BOOTSTRAPPED=1 sh "$extracted/install.sh" "$@" &
     BOOT_CHILD=$!
     if wait "$BOOT_CHILD"; then
         status=0
@@ -164,26 +164,26 @@ case "$(uname -m)" in
 esac
 
 # Local mode iff invoked as install.sh and sits beside the full payload.
-# Five payload files besides the script itself; none -> bootstrap, some -> fail.
+# Six payload files besides the script itself; none -> bootstrap, some -> fail.
 DIR="$(cd "$(dirname "$0")" && pwd)"
 LOCAL_PAYLOAD=0
 if [ "${0##*/}" = "install.sh" ]; then
     payload_count=0
-    for f in quadletward quadletward.service quadletward.timer config.json.example SHA256SUMS; do
+    for f in tendpup tendpup.service tendpup.timer uninstall.sh config.json.example SHA256SUMS; do
         if [ -f "$DIR/$f" ]; then
             payload_count=$((payload_count+1))
         fi
     done
-    if [ "$payload_count" = "5" ]; then
+    if [ "$payload_count" = "6" ]; then
         LOCAL_PAYLOAD=1
     elif [ "$payload_count" != "0" ]; then
-        echo "install.sh: partial payload in $DIR (found $payload_count of 5 payload files); refusing to bootstrap over it" >&2
+        echo "install.sh: partial payload in $DIR (found $payload_count of 6 payload files); refusing to bootstrap over it" >&2
         exit 1
     fi
 fi
 
 if [ "$LOCAL_PAYLOAD" != "1" ]; then
-    if [ "${QUADLETWARD_BOOTSTRAPPED:-0}" = "1" ]; then
+    if [ "${TENDPUP_BOOTSTRAPPED:-0}" = "1" ]; then
         echo "install.sh: extracted release payload missing" >&2
         exit 1
     fi
@@ -198,10 +198,10 @@ if [ ! -f SHA256SUMS ]; then
     exit 1
 fi
 # Exact manifest: `sha256sum -c` alone would accept a manifest that
-# omits or adds payload files (e.g. an unverified quadletward.timer).
-# Require exactly the five bare filenames staged below.
-if [ "$(awk '{print $2}' SHA256SUMS | sort | tr '\n' ' ')" != "config.json.example install.sh quadletward quadletward.service quadletward.timer " ]; then
-    echo "install.sh: SHA256SUMS must list exactly: config.json.example install.sh quadletward quadletward.service quadletward.timer" >&2
+# omits or adds payload files (e.g. an unverified tendpup.timer).
+# Require exactly the six bare filenames staged below.
+if [ "$(awk '{print $2}' SHA256SUMS | sort | tr '\n' ' ')" != "config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh " ]; then
+    echo "install.sh: SHA256SUMS must list exactly: config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh" >&2
     exit 1
 fi
 if ! sha256sum -c SHA256SUMS; then
@@ -211,9 +211,9 @@ fi
 
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
-BIN_DEST="$BIN_DIR/quadletward"
-SVC_DEST="$UNIT_DIR/quadletward.service"
-TIMER_DEST="$UNIT_DIR/quadletward.timer"
+BIN_DEST="$BIN_DIR/tendpup"
+SVC_DEST="$UNIT_DIR/tendpup.service"
+TIMER_DEST="$UNIT_DIR/tendpup.timer"
 
 mkdir -p "$BIN_DIR" "$UNIT_DIR"
 
@@ -221,7 +221,7 @@ mkdir -p "$BIN_DIR" "$UNIT_DIR"
 # nothing below runs unlocked). The lock file is deliberately left
 # in place: unlinking it would race with a concurrent opener.
 command -v flock >/dev/null 2>&1 || { echo "install.sh: flock not found; refusing to install without locking" >&2; exit 1; }
-exec 9>>"$BIN_DIR/.quadletward-install.lock"
+exec 9>>"$BIN_DIR/.tendpup-install.lock"
 if ! flock -n 9; then
     echo "install.sh: another install is in progress (lock held); refusing to run concurrently" >&2
     exit 1
@@ -229,8 +229,8 @@ fi
 
 # Staging dir lives in BIN_DIR so `mv` onto BIN_DEST is a rename on
 # the same filesystem. Backup dir holds the previous files for rollback.
-STAGE_DIR="$(mktemp -d "$BIN_DIR/.quadletward-stage.XXXXXX")"
-BACKUP_DIR="$(mktemp -d "$BIN_DIR/.quadletward-backup.XXXXXX")"
+STAGE_DIR="$(mktemp -d "$BIN_DIR/.tendpup-stage.XXXXXX")"
+BACKUP_DIR="$(mktemp -d "$BIN_DIR/.tendpup-backup.XXXXXX")"
 
 ROLLOUT_STARTED=0
 INSTALL_OK=0
@@ -239,6 +239,18 @@ HAD_PRIOR=0
 if [ -e "$BIN_DEST" ] || [ -e "$SVC_DEST" ] || [ -e "$TIMER_DEST" ]; then
     HAD_PRIOR=1
 fi
+# Legacy quadletward installation detection. Legacy presence is NOT a
+# tendpup prior install: a fresh tendpup install still leaves its timer
+# stopped and disabled. Legacy config/state directories are never touched.
+LEGACY_BIN="$BIN_DIR/quadletward"
+LEGACY_SVC="$UNIT_DIR/quadletward.service"
+LEGACY_TIMER="$UNIT_DIR/quadletward.timer"
+LEGACY_MIRROR="$HOME/.config/containers/systemd/quadletward"
+LEGACY_PRESENT=0
+if [ -e "$LEGACY_BIN" ] || [ -e "$LEGACY_SVC" ] || [ -e "$LEGACY_TIMER" ] || [ -e "$LEGACY_MIRROR" ]; then
+    LEGACY_PRESENT=1
+fi
+LEGACY_TIMER_STATE=""
 
 restore_file() {
     # $1 = backup path, $2 = destination, $3 = mode.
@@ -261,23 +273,74 @@ restore_timer() {
     if [ "$HAD_PRIOR" = "0" ]; then
         # With no prior payload files the timer must end stopped and disabled
         # so a stale enable cannot fire against a missing binary.
-        sys stop quadletward.timer 2>/dev/null || true
-        sys disable quadletward.timer 2>/dev/null || true
+        sys stop tendpup.timer 2>/dev/null || true
+        sys disable tendpup.timer 2>/dev/null || true
     elif [ "$PRIOR_TIMER_STATE" = "active" ]; then
-        sys start quadletward.timer 2>/dev/null || true
+        sys start tendpup.timer 2>/dev/null || true
     else
-        sys stop quadletward.timer 2>/dev/null || true
+        sys stop tendpup.timer 2>/dev/null || true
+    fi
+    # Rollback leaves legacy files untouched; restore its timer only if it
+    # was active before the drain.
+    if [ "$LEGACY_PRESENT" = "1" ] && [ "$LEGACY_TIMER_STATE" = "active" ]; then
+        sys start quadletward.timer 2>/dev/null || true
     fi
 }
 
 rollback() {
     echo "install.sh: rolling back previous installation..." >&2
-    restore_file "$BACKUP_DIR/quadletward" "$BIN_DEST" 0755
-    restore_file "$BACKUP_DIR/quadletward.service" "$SVC_DEST" 0644
-    restore_file "$BACKUP_DIR/quadletward.timer" "$TIMER_DEST" 0644
+    restore_file "$BACKUP_DIR/tendpup" "$BIN_DEST" 0755
+    restore_file "$BACKUP_DIR/tendpup.service" "$SVC_DEST" 0644
+    restore_file "$BACKUP_DIR/tendpup.timer" "$TIMER_DEST" 0644
     sys daemon-reload 2>/dev/null || true
     restore_timer
     echo "install.sh: rollback complete" >&2
+}
+
+legacy_cleanup() {
+    # Best-effort cleanup after a successful tendpup install. Failures warn
+    # and never roll back tendpup. Legacy config/state directories stay.
+    if [ "$LEGACY_PRESENT" != "1" ]; then
+        return 0
+    fi
+    LEGACY_WARN=0
+    if ! sys stop quadletward.timer 2>/dev/null; then
+        echo "install.sh: warning: failed to stop legacy quadletward.timer" >&2
+        LEGACY_WARN=1
+    fi
+    if ! sys stop quadletward.service 2>/dev/null; then
+        echo "install.sh: warning: failed to stop legacy quadletward.service" >&2
+        LEGACY_WARN=1
+    fi
+    if ! sys disable quadletward.timer 2>/dev/null; then
+        echo "install.sh: warning: failed to disable legacy quadletward.timer" >&2
+        LEGACY_WARN=1
+    fi
+    if ! sys disable quadletward.service 2>/dev/null; then
+        echo "install.sh: warning: failed to disable legacy quadletward.service" >&2
+        LEGACY_WARN=1
+    fi
+    if ! rm -f "$LEGACY_SVC" "$LEGACY_TIMER" 2>/dev/null; then
+        echo "install.sh: warning: failed to remove legacy quadletward unit files" >&2
+        LEGACY_WARN=1
+    fi
+    if ! sys daemon-reload 2>/dev/null; then
+        echo "install.sh: warning: failed to daemon-reload after legacy cleanup" >&2
+        LEGACY_WARN=1
+    fi
+    if ! rm -f "$LEGACY_BIN" 2>/dev/null; then
+        echo "install.sh: warning: failed to remove legacy quadletward binary" >&2
+        LEGACY_WARN=1
+    fi
+    if ! rm -rf "$LEGACY_MIRROR" 2>/dev/null; then
+        echo "install.sh: warning: failed to remove legacy quadletward mirror" >&2
+        LEGACY_WARN=1
+    fi
+    if [ "$LEGACY_WARN" = "0" ]; then
+        echo "install.sh: legacy quadletward installation removed (config and state preserved)"
+    else
+        echo "install.sh: legacy quadletward cleanup incomplete (warnings above); leftover files can be removed with deploy/uninstall.sh" >&2
+    fi
 }
 
 cleanup() {
@@ -285,6 +348,9 @@ cleanup() {
     trap - EXIT INT TERM HUP
     if [ "$INSTALL_OK" != "1" ] && [ "$ROLLOUT_STARTED" = "1" ]; then
         rollback || echo "install.sh: rollback failed; inspect $BIN_DEST $SVC_DEST $TIMER_DEST manually" >&2
+    fi
+    if [ "$INSTALL_OK" = "1" ]; then
+        legacy_cleanup
     fi
     rm -rf "$STAGE_DIR" "$BACKUP_DIR"
     exit "$status"
@@ -295,9 +361,9 @@ trap 'exit 1' INT TERM HUP
 # --- 3. Stage atomically + verify exec BEFORE replacing -------------------
 # install.sh, config.json.example and SHA256SUMS are staged for
 # verification only (staged copies are never executed or installed).
-cp quadletward quadletward.service quadletward.timer install.sh config.json.example SHA256SUMS "$STAGE_DIR/"
-chmod 0755 "$STAGE_DIR/quadletward"
-chmod 0644 "$STAGE_DIR/quadletward.service" "$STAGE_DIR/quadletward.timer"
+cp tendpup tendpup.service tendpup.timer install.sh uninstall.sh config.json.example SHA256SUMS "$STAGE_DIR/"
+chmod 0755 "$STAGE_DIR/tendpup"
+chmod 0644 "$STAGE_DIR/tendpup.service" "$STAGE_DIR/tendpup.timer"
 
 # Verify what will actually be installed, not the pre-copy originals
 # (closes the check-vs-copy window on the extracted tarball dir).
@@ -306,46 +372,66 @@ if ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null); then
     exit 1
 fi
 
-if ! "$STAGE_DIR/quadletward" version >/dev/null 2>&1; then
-    echo "install.sh: staged binary failed to execute (quadletward version); refusing to replace installed binary" >&2
+if ! "$STAGE_DIR/tendpup" version >/dev/null 2>&1; then
+    echo "install.sh: staged binary failed to execute (tendpup version); refusing to replace installed binary" >&2
     exit 1
 fi
 
 # --- 4. Record prior timer state, BEFORE stopping anything ----------------
-PRIOR_TIMER_STATE="$(sys is-active quadletward.timer 2>/dev/null || true)"
+PRIOR_TIMER_STATE="$(sys is-active tendpup.timer 2>/dev/null || true)"
 case "$PRIOR_TIMER_STATE" in
     "") echo "install.sh: could not determine prior timer state (systemctl error); refusing to install" >&2; exit 1 ;;
     active) ;;
     *) PRIOR_TIMER_STATE="inactive" ;;
 esac
+LEGACY_TIMER_STATE=""
+if [ "$LEGACY_PRESENT" = "1" ]; then
+    LEGACY_TIMER_STATE="$(sys is-active quadletward.timer 2>/dev/null || true)"
+    case "$LEGACY_TIMER_STATE" in
+        active) ;;
+        *) LEGACY_TIMER_STATE="inactive" ;;
+    esac
+fi
 
 # --- 5. Back up previous files, then stop + replace -----------------------
-if [ -f "$BIN_DEST" ]; then cp -p "$BIN_DEST" "$BACKUP_DIR/quadletward"; fi
-if [ -f "$SVC_DEST" ]; then cp -p "$SVC_DEST" "$BACKUP_DIR/quadletward.service"; fi
-if [ -f "$TIMER_DEST" ]; then cp -p "$TIMER_DEST" "$BACKUP_DIR/quadletward.timer"; fi
+if [ -f "$BIN_DEST" ]; then cp -p "$BIN_DEST" "$BACKUP_DIR/tendpup"; fi
+if [ -f "$SVC_DEST" ]; then cp -p "$SVC_DEST" "$BACKUP_DIR/tendpup.service"; fi
+if [ -f "$TIMER_DEST" ]; then cp -p "$TIMER_DEST" "$BACKUP_DIR/tendpup.timer"; fi
 
 ROLLOUT_STARTED=1
 
 # L6: drain the timer/service around the update so a tick cannot run
 # against a half-replaced binary/units.
-sys stop quadletward.timer 2>/dev/null || true
-sys stop quadletward.service 2>/dev/null || true
+sys stop tendpup.timer 2>/dev/null || true
+sys stop tendpup.service 2>/dev/null || true
+if [ "$LEGACY_PRESENT" = "1" ]; then
+    sys stop quadletward.timer 2>/dev/null || true
+    sys stop quadletward.service 2>/dev/null || true
+fi
 # Drain check: `stop` failures are tolerated above only for
 # not-loaded units (fresh install); a still-active unit means a sync
 # may be running against the binary/units about to be replaced.
-for unit in quadletward.timer quadletward.service; do
+for unit in tendpup.timer tendpup.service; do
     if [ "$(sys is-active "$unit" 2>/dev/null || true)" = "active" ]; then
         echo "install.sh: $unit still active after stop; refusing to replace files under a running sync" >&2
         exit 1
     fi
 done
+if [ "$LEGACY_PRESENT" = "1" ]; then
+    for unit in quadletward.timer quadletward.service; do
+        if [ "$(sys is-active "$unit" 2>/dev/null || true)" = "active" ]; then
+            echo "install.sh: $unit still active after stop; refusing to replace files under a running sync" >&2
+            exit 1
+        fi
+    done
+fi
 
 # Atomic per file: rename from the staging dir onto the destination.
-mv -f "$STAGE_DIR/quadletward" "$BIN_DEST"
+mv -f "$STAGE_DIR/tendpup" "$BIN_DEST"
 # Verify the installed binary runs (again, now in place).
 "$BIN_DEST" version >/dev/null
-mv -f "$STAGE_DIR/quadletward.service" "$SVC_DEST"
-mv -f "$STAGE_DIR/quadletward.timer" "$TIMER_DEST"
+mv -f "$STAGE_DIR/tendpup.service" "$SVC_DEST"
+mv -f "$STAGE_DIR/tendpup.timer" "$TIMER_DEST"
 
 sys daemon-reload
 
@@ -357,37 +443,37 @@ sys daemon-reload
 # to the final echo.
 case "$HAD_PRIOR:$PRIOR_TIMER_STATE" in
     0:*)
-        sys stop quadletward.timer 2>/dev/null || true
-        sys disable quadletward.timer 2>/dev/null || true
+        sys stop tendpup.timer 2>/dev/null || true
+        sys disable tendpup.timer 2>/dev/null || true
         # Timer must NOT be enabled: disable covers a leftover enable
         # symlink from a partially removed install (HAD_PRIOR checks
         # payload files only).
-        echo "quadletward installed ($ARCH); timer left stopped (fresh install)"
+        echo "tendpup installed ($ARCH); timer left stopped (fresh install)"
         echo "Configure the repo and root, sync, then enable the timer:"
-        echo "  quadletward sync"
-        echo "  systemctl --user enable --now quadletward.timer"
+        echo "  tendpup sync"
+        echo "  systemctl --user enable --now tendpup.timer"
         INSTALL_OK=1
         exit 0
         ;;
     1:active)
-        sys enable --now quadletward.timer
+        sys enable --now tendpup.timer
         ;;
     1:inactive)
         # Update of an existing install whose timer was paused: keep it paused.
-        sys stop quadletward.timer 2>/dev/null || true
-        echo "quadletward installed ($ARCH); timer left paused (was inactive before install)"
+        sys stop tendpup.timer 2>/dev/null || true
+        echo "tendpup installed ($ARCH); timer left paused (was inactive before install)"
         INSTALL_OK=1
         exit 0
         ;;
     *)
         # Defensive: never enable an unrecognized state.
-        sys stop quadletward.timer 2>/dev/null || true
-        sys disable quadletward.timer 2>/dev/null || true
-        echo "quadletward installed ($ARCH); timer left stopped (prior state $PRIOR_TIMER_STATE)"
+        sys stop tendpup.timer 2>/dev/null || true
+        sys disable tendpup.timer 2>/dev/null || true
+        echo "tendpup installed ($ARCH); timer left stopped (prior state $PRIOR_TIMER_STATE)"
         INSTALL_OK=1
         exit 0
         ;;
 esac
 
 INSTALL_OK=1
-echo "quadletward installed ($ARCH); timer enabled"
+echo "tendpup installed ($ARCH); timer enabled"

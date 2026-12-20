@@ -509,7 +509,8 @@ func sensitiveHome(rest string) bool {
 	}
 	for _, prefix := range []string{
 		".ssh/", ".gnupg/", ".docker/", ".config/containers", ".config/systemd",
-		".config/quadletward", ".local/state/quadletward", ".local/share/containers",
+		".config/quadletward", ".local/state/quadletward",
+		".config/tendpup", ".local/state/tendpup", ".local/share/containers",
 		".kube/", ".aws/", ".azure/",
 	} {
 		if strings.HasPrefix(rest, prefix) {

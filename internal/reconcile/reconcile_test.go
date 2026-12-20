@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"quadletward/internal/config"
-	"quadletward/internal/git"
+	"tendpup/internal/config"
+	"tendpup/internal/git"
 )
 
 type testManager struct {
@@ -63,7 +63,7 @@ func setup(t *testing.T) *sandbox {
 	t.Helper()
 	root := t.TempDir()
 	search := filepath.Join(root, "units")
-	m := &testManager{root: filepath.Join(search, "quadletward"), units: map[string]status{}}
+	m := &testManager{root: filepath.Join(search, "tendpup"), units: map[string]status{}}
 	s := &sandbox{t, engine{filepath.Join(root, "state"), m.root, []string{search}, m, io.Discard}, m, config.Config{Repo: t.TempDir(), Root: "bundles"}}
 	s.git("init", "-b", "main")
 	return s
@@ -321,7 +321,7 @@ func TestUnreachableLastSuccessSelfHeals(t *testing.T) {
 	s.sync("daemon-reload", "start a.service", "start b.service")
 	write(t, filepath.Join(root, "alpha/data"), "2")
 	s.commit()
-	ref := filepath.Join(s.e.state, "repo.git", "refs", "quadletward", "last-success")
+	ref := filepath.Join(s.e.state, "repo.git", "refs", "tendpup", "last-success")
 	if err := os.MkdirAll(filepath.Dir(ref), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -397,6 +397,18 @@ func TestMalformedGroupStateSelfHeals(t *testing.T) {
 		t.Fatalf("missing unreachable warning: %q", log.String())
 	}
 	s.sync()
+}
+
+func TestReservedUnitsRejected(t *testing.T) {
+	for _, name := range []string{"tendpup", "quadletward"} {
+		s := setup(t)
+		write(t, filepath.Join(s.c.Repo, "bundles", name, name+".container"), "[Container]\nImage=localhost/test\n")
+		s.commit()
+		s.rejected(name + ".service is reserved for tendpup")
+		if _, err := os.Stat(s.e.owned); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: reserved unit mutated deployment: %v", name, err)
+		}
+	}
 }
 
 func TestDenylistRejectsBeforeMutation(t *testing.T) {

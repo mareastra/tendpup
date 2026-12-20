@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"os"
 
-	"quadletward/internal/git"
+	"tendpup/internal/git"
 )
 
 type state struct {

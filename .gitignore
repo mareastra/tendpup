@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MPL-2.0
-# quadletward build output (make build / make release)
+# tendpup build output (make build / make release)
 dist/
-# Local binary from `go build -o quadletward ./cmd/quadletward`
-/quadletward
+# Local binary from `go build -o tendpup ./cmd/tendpup`
+/tendpup
 
 # Go binaries & test artifacts (compiled binaries never belong in git)
 *.exe

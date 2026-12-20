@@ -6,13 +6,13 @@ import (
 	"os"
 	"strings"
 
-	"quadletward/internal/config"
-	"quadletward/internal/reconcile"
+	"tendpup/internal/config"
+	"tendpup/internal/reconcile"
 )
 
 var version = "dev"
 
-const usage = "usage: quadletward [--config <path>] sync\n       quadletward version\n"
+const usage = "usage: tendpup [--config <path>] sync\n       tendpup version\n"
 
 func main() { os.Exit(run(os.Args[1:])) }
 
@@ -26,7 +26,7 @@ func run(args []string) int {
 		case "sync":
 			cfg, err := config.Load(path)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "quadletward: config:", err)
+				fmt.Fprintln(os.Stderr, "tendpup: config:", err)
 				return 2
 			}
 			if err := reconcile.Sync(cfg, os.Stdout); err != nil {
@@ -36,7 +36,7 @@ func run(args []string) int {
 			return 0
 		case "version":
 			if path == "" {
-				fmt.Println("quadletward", version)
+				fmt.Println("tendpup", version)
 				return 0
 			}
 		case "--help", "-h":

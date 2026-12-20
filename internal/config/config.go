@@ -23,7 +23,7 @@ func Load(path string) (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		path = filepath.Join(home, ".config/quadletward/config.json")
+		path = filepath.Join(home, ".config/tendpup/config.json")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

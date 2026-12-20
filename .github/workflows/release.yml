@@ -51,8 +51,8 @@ jobs:
           name: release-archives
           if-no-files-found: error
           path: |
-            dist/quadletward-${{ github.ref_name }}-linux-amd64.tar.gz
-            dist/quadletward-${{ github.ref_name }}-linux-arm64.tar.gz
+            dist/tendpup-${{ github.ref_name }}-linux-amd64.tar.gz
+            dist/tendpup-${{ github.ref_name }}-linux-arm64.tar.gz
             dist/SHA256SUMS
 
   publish:
@@ -75,6 +75,6 @@ jobs:
           gh release create "$VERSION" --verify-tag \
             --title "$VERSION" \
             --notes "Source: ${source_url}" \
-            "quadletward-$VERSION-linux-amd64.tar.gz" \
-            "quadletward-$VERSION-linux-arm64.tar.gz" \
+            "tendpup-$VERSION-linux-amd64.tar.gz" \
+            "tendpup-$VERSION-linux-arm64.tar.gz" \
             "SHA256SUMS"

@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MPL-2.0
 [Unit]
-Description=Run quadletward sync every 5 minutes
+Description=Run tendpup sync every 5 minutes
 
 [Timer]
 OnBootSec=1m
 OnUnitActiveSec=5m
-Unit=quadletward.service
+Unit=tendpup.service
 
 [Install]
 WantedBy=timers.target

@@ -1,8 +1,8 @@
-# quadletward — keep rootless Podman Quadlets in sync with Git.
+# tendpup — keep rootless Podman Quadlets in sync with Git.
 
 Reconcile Podman Quadlets from a Git repository. Each workload directory is a **restart group**: changing its container definition or a companion file restarts that group, while unchanged, running groups stay up. It is primarily for people running a single server who want to deploy and manage Podman Quadlets on it and do not want to deploy Kubernetes.
 
-> **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. quadletward mirrors files into `~/.config/containers/systemd/quadletward/`; keep independently managed Quadlets outside that directory. A fixed preflight denylist rejects container options that would allow host-root escalation (privileged mode, host namespaces, dangerous capabilities/devices/security options, and bind mounts of sensitive host paths such as `/`), but it is not a sandbox and does not limit code running as the workload user.
+> **Trust the workload repository as deployment code.** Anyone who can merge into its default branch can deploy as the workload user. tendpup mirrors files into `~/.config/containers/systemd/tendpup/`; keep independently managed Quadlets outside that directory. A fixed preflight denylist rejects container options that would allow host-root escalation (privileged mode, host namespaces, dangerous capabilities/devices/security options, and bind mounts of sensitive host paths such as `/`), but it is not a sandbox and does not limit code running as the workload user.
 
 ## First sync
 
@@ -11,21 +11,21 @@ Reconcile Podman Quadlets from a Git repository. Each workload directory is a **
 Run as the workload user:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh | sh
 ```
 
-The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. On a fresh installation, the timer is stopped and disabled, and the installer prints the enable sequence while you configure the first sync. Re-running the same command updates quadletward and preserves the timer's prior active or paused state. Fresh installs no longer enable the timer automatically, and the former `--no-start` opt-out flag has been removed: passing it now fails as an unknown argument.
+The installer downloads its pinned Linux release for your architecture by default, verifies the archive against the release `SHA256SUMS`, and installs the binary and user units. On a fresh installation, the timer is stopped and disabled, and the installer prints the enable sequence while you configure the first sync. Re-running the same command updates tendpup and preserves the timer's prior active or paused state. Fresh installs no longer enable the timer automatically, and the former `--no-start` opt-out flag has been removed: passing it now fails as an unknown argument.
 
-Pin a specific release by passing `QUADLETWARD_VERSION` to the `sh` side of the pipe; replace `vYYYY.MM.DD.NN` with the release tag you want:
+Pin a specific release by passing `TENDPUP_VERSION` to the `sh` side of the pipe; replace `vYYYY.MM.DD.NN` with the release tag you want:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | QUADLETWARD_VERSION=vYYYY.MM.DD.NN sh
+curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh | TENDPUP_VERSION=vYYYY.MM.DD.NN sh
 ```
 
 To inspect the installer before running it, download it to a file first:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh
+curl -fsSLO https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh
 less install.sh
 sh ./install.sh
 ```
@@ -34,7 +34,7 @@ Piping the script, or running the downloaded `install.sh` in an empty directory,
 
 ### Manual install / verify before running
 
-Download and verify the Linux release archive yourself from the [releases page](https://github.com/zero-drift-ops/quadletward/releases). Choose the `amd64` or `arm64` archive for the release tag you want. Run the following as the workload user in an empty directory, replacing `vYYYY.MM.DD.NN` with that tag. Set `arch=arm64` for ARM Linux.
+Download and verify the Linux release archive yourself from the [releases page](https://github.com/mareastra/tendpup/releases). Choose the `amd64` or `arm64` archive for the release tag you want. Run the following as the workload user in an empty directory, replacing `vYYYY.MM.DD.NN` with that tag. Set `arch=arm64` for ARM Linux.
 
 ```sh
 (
@@ -42,8 +42,8 @@ Download and verify the Linux release archive yourself from the [releases page](
   # Replace vYYYY.MM.DD.NN with the release tag you want.
   tag=vYYYY.MM.DD.NN
   arch=amd64
-  dir="quadletward-$tag-linux-$arch"
-  base="https://github.com/zero-drift-ops/quadletward/releases/download/$tag"
+  dir="tendpup-$tag-linux-$arch"
+  base="https://github.com/mareastra/tendpup/releases/download/$tag"
   curl -fLO "$base/$dir.tar.gz"
   curl -fLO "$base/SHA256SUMS"
   awk -v file="$dir.tar.gz" '$2 == file' SHA256SUMS | sha256sum -c -
@@ -56,9 +56,9 @@ Download and verify the Linux release archive yourself from the [releases page](
 
 Get the expected digest from a trusted source, such as the project's release page. A checksum from the same untrusted mirror as the archive does not establish authenticity. On a fresh installation, the timer is left stopped and disabled while you configure the first sync; the installer prints the enable sequence.
 
-### 2. Point quadletward at your workloads
+### 2. Point tendpup at your workloads
 
-Set `~/.config/quadletward/config.json` to your repository and workload directory:
+Set `~/.config/tendpup/config.json` to your repository and workload directory:
 
 ```json
 {
@@ -72,10 +72,10 @@ Set `~/.config/quadletward/config.json` to your repository and workload director
 ### 3. Sync once, then enable the timer
 
 ```sh
-quadletward sync && systemctl --user enable --now quadletward.timer
+tendpup sync && systemctl --user enable --now tendpup.timer
 ```
 
-The manual sync prints to the terminal. If it succeeds, the timer takes over. Read scheduled sync logs with `journalctl --user -u quadletward.service`.
+The manual sync prints to the terminal. If it succeeds, the timer takes over. Read scheduled sync logs with `journalctl --user -u tendpup.service`.
 
 ## Organize restart groups
 
@@ -107,10 +107,45 @@ A sync fetches the default branch and validates the layout before changing servi
 | --- | --- |
 | Retire one workload | Delete its whole group from Git. |
 | Retire all workloads | Remove the groups but keep a tracked file such as `bundles/README.md` so Git retains the root. |
-| Pause for maintenance | Stop `quadletward.timer`, let any current sync finish, then start the timer when ready. |
+| Pause for maintenance | Stop `tendpup.timer`, let any current sync finish, then start the timer when ready. |
 | Roll back a change | Run `git revert` in the workload repository, push the revert and sync again. |
 
-quadletward does not sandbox the workload repository beyond that fixed host-root denylist (which has no configuration knob), perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
+tendpup does not sandbox the workload repository beyond that fixed host-root denylist (which has no configuration knob), perform health checks, automatically roll back deployments, delete application data or prune Podman resources.
+
+## Migration from quadletward
+
+This project was renamed from the previous GitHub account/repository
+(`quadletward`) to `mareastra/tendpup` (GitHub account and repository). For an
+existing installation:
+
+- Move `~/.config/quadletward/config.json` to `~/.config/tendpup/config.json`
+  manually, or let pyinfra write the new path. The runtime state directory is
+  new (`~/.local/state/tendpup`); a fresh sync rebuilds it.
+- `QUADLETWARD_VERSION` is no longer recognized; use `TENDPUP_VERSION` to pin
+  a release.
+- Previous releases carry `quadletward-*` asset names and are not
+  bootstrappable with the new installer. Use the latest release.
+- The installer detects a legacy `quadletward` binary, user units and mirror
+  and removes them after a successful `tendpup` install (leaving
+  `~/.config/quadletward` and `~/.local/state/quadletward` untouched). On a
+  fresh `tendpup` install the new timer is still left stopped and disabled.
+
+## Uninstall
+
+Run as the workload user:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/uninstall.sh | sh -s -- [--yes] [--purge]
+```
+
+By default the uninstaller removes the `tendpup` binary, user units, mirror,
+staging leftovers and any legacy `quadletward` equivalents, but keeps
+configuration and state under `~/.config/tendpup`, `~/.config/quadletward`,
+`~/.local/state/tendpup` and `~/.local/state/quadletward`. Pass `--purge` to
+remove those directories too. It prompts for confirmation; add `--yes` for a
+non-interactive one-shot (required when piped or stdin is not a terminal),
+which is handy on legacy hosts because the script also removes the legacy
+`quadletward` installation.
 
 ## Development
 

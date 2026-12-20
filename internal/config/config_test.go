@@ -10,7 +10,7 @@ import (
 func TestConfig(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	path := filepath.Join(home, ".config/quadletward/config.json")
+	path := filepath.Join(home, ".config/tendpup/config.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}

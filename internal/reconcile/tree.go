@@ -13,7 +13,7 @@ import (
 	"strings"
 	"unicode"
 
-	"quadletward/internal/git"
+	"tendpup/internal/git"
 )
 
 type file struct {
@@ -262,7 +262,7 @@ func (p *plan) mirror(root string, want *snapshot) error {
 }
 
 func replace(path string, f file) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".quadletward-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tendpup-*")
 	if err != nil {
 		return err
 	}

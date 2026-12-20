@@ -7,7 +7,7 @@ export CGO_ENABLED
 .PHONY: build test vet release clean
 
 build:
-	$(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o dist/quadletward ./cmd/quadletward
+	$(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o dist/tendpup ./cmd/tendpup
 
 test:
 	$(GO) test ./...
@@ -19,11 +19,11 @@ release:
 	@set -eu; \
 	case "$(VERSION)" in \
 	v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]) \
-		matches=$$(grep -c '^VERSION="$${QUADLETWARD_VERSION:-[^"]*}"$$' deploy/install.sh || true); \
+		matches=$$(grep -c '^VERSION="$${TENDPUP_VERSION:-[^"]*}"$$' deploy/install.sh || true); \
 		if [ "$$matches" != "1" ]; then \
 			echo "release: deploy/install.sh must contain exactly one default VERSION line (found $$matches)" >&2; exit 1; \
 		fi; \
-		default_version=$$(sed -n 's/^VERSION="$${QUADLETWARD_VERSION:-\([^"]*\)}"$$/\1/p' deploy/install.sh); \
+		default_version=$$(sed -n 's/^VERSION="$${TENDPUP_VERSION:-\([^"]*\)}"$$/\1/p' deploy/install.sh); \
 		if [ "$$default_version" != "$(VERSION)" ]; then \
 			echo "release: VERSION=$(VERSION) differs from deploy/install.sh default $$default_version; bump deploy/install.sh and deploy/install_test.sh (README.md has no release tag)" >&2; exit 1; \
 		fi; \
@@ -35,15 +35,15 @@ release:
 		;; \
 	esac; \
 	for arch in amd64 arm64; do \
-		stage="dist/release/quadletward-$(VERSION)-linux-$$arch"; \
+		stage="dist/release/tendpup-$(VERSION)-linux-$$arch"; \
 		rm -rf "$$stage"; mkdir -p "$$stage"; \
-		GOOS=linux GOARCH=$$arch $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$stage/quadletward" ./cmd/quadletward; \
-		cp deploy/systemd/quadletward.service deploy/systemd/quadletward.timer deploy/install.sh deploy/config.json.example LICENSE "$$stage/"; \
-		(cd "$$stage" && sha256sum quadletward quadletward.service quadletward.timer install.sh config.json.example > SHA256SUMS); \
-		COPYFILE_DISABLE=1 tar -czf "dist/quadletward-$(VERSION)-linux-$$arch.tar.gz" -C dist/release "quadletward-$(VERSION)-linux-$$arch"; \
-		echo "built dist/quadletward-$(VERSION)-linux-$$arch.tar.gz"; \
+		GOOS=linux GOARCH=$$arch $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o "$$stage/tendpup" ./cmd/tendpup; \
+		cp deploy/systemd/tendpup.service deploy/systemd/tendpup.timer deploy/install.sh deploy/uninstall.sh deploy/config.json.example LICENSE "$$stage/"; \
+		(cd "$$stage" && sha256sum config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh > SHA256SUMS); \
+		COPYFILE_DISABLE=1 tar -czf "dist/tendpup-$(VERSION)-linux-$$arch.tar.gz" -C dist/release "tendpup-$(VERSION)-linux-$$arch"; \
+		echo "built dist/tendpup-$(VERSION)-linux-$$arch.tar.gz"; \
 	done; \
-	(cd dist && sha256sum "quadletward-$(VERSION)-linux-amd64.tar.gz" "quadletward-$(VERSION)-linux-arm64.tar.gz" > SHA256SUMS); \
+	(cd dist && sha256sum "tendpup-$(VERSION)-linux-amd64.tar.gz" "tendpup-$(VERSION)-linux-arm64.tar.gz" > SHA256SUMS); \
 	echo "built dist/SHA256SUMS"
 
 clean:
