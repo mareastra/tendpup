@@ -1,16 +1,30 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
 # quadletward install.sh — manual operator install/update.
-# Verifies SHA256SUMS, installs the binary + units, enables the timer.
+# Verifies SHA256SUMS, installs the binary + units. Fresh installs leave
+# the timer stopped and disabled; updates preserve the prior timer state.
 # No self-update: re-running this script is the update path.
 #
-# Usage: ./install.sh [--no-start]
-#   --no-start (fresh installs only): install files, run daemon-reload,
-#     leave the timer stopped and NOT enabled, and print the manual
-#     enable sequence. Updates ignore --no-start and preserve the
-#     timer's prior active/paused state as before.
-#   Unknown arguments are rejected before any check or install runs.
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/zero-drift-ops/quadletward/main/deploy/install.sh | sh
+#   ./install.sh                 (from an extracted release directory)
+#   ./install.sh --help
+#   QUADLETWARD_VERSION=vYYYY.MM.DD.NN overrides the pinned default
+#   release tag when bootstrapping (not a local payload install).
 #
+# Mode selection:
+#   Local payload mode is an internal mechanism used by the bootstrap
+#   re-exec and the manual verified-extracted-release flow. It is used
+#   only when invoked as `install.sh` (e.g. ./install.sh or `sh install.sh`)
+#   with all five release payload files beside it. If invoked as install.sh
+#   with none of those files present (e.g. downloaded and run in an empty
+#   directory), or invoked any other way (e.g. curl | sh), it bootstraps
+#   the pinned release. A partial payload beside install.sh is refused
+#   rather than bootstrapped over.
+#   On a fresh install (no prior payload) the timer is left stopped and
+#   disabled, and the manual enable sequence is printed. Updates preserve
+#   the timer's prior active or paused state.
+#   Unknown arguments are rejected before any check or install runs.
 # Installer safety:
 #  1. SHA256SUMS must list exactly the five payload files (no
 #     omissions/extras) and verify first (integrity, not authenticity).
@@ -30,28 +44,153 @@
 #     file on the same filesystem), never by writing in place.
 set -eu
 
+VERSION="${QUADLETWARD_VERSION:-v2026.12.20.01}"
+
 # Single systemctl --user entry point (preserves argv exactly).
 sys() {
     systemctl --user "$@"
 }
 
+# Bootstrap mode: run without an extracted release payload (e.g. curl | sh).
+BOOT_DIR=""
+BOOT_CHILD=""
+bootstrap_cleanup() {
+    status=$?
+    trap - EXIT INT TERM HUP
+    if [ -n "$BOOT_CHILD" ]; then
+        kill "$BOOT_CHILD" 2>/dev/null || true
+    fi
+    if [ -n "$BOOT_DIR" ]; then
+        rm -rf "$BOOT_DIR"
+    fi
+    exit "$status"
+}
+bootstrap_signal() {
+    # $1 = conventional 128+signal exit status.
+    trap - INT TERM HUP
+    if [ -n "$BOOT_CHILD" ]; then
+        kill "$BOOT_CHILD" 2>/dev/null || true
+    fi
+    exit "$1"
+}
+bootstrap() {
+    for tool in curl tar sha256sum; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "install.sh: $tool not found; cannot bootstrap release" >&2
+            exit 1
+        fi
+    done
+    case "$VERSION" in
+        v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]) ;;
+        *)
+            echo "install.sh: invalid QUADLETWARD_VERSION: $VERSION (expected vYYYY.MM.DD.NN)" >&2
+            exit 1
+            ;;
+    esac
+    echo "install.sh: bootstrapping quadletward $VERSION (linux-$ARCH)"
+    BOOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quadletward-install.XXXXXX")"
+    trap bootstrap_cleanup EXIT
+    trap 'bootstrap_signal 130' INT
+    trap 'bootstrap_signal 143' TERM
+    trap 'bootstrap_signal 129' HUP
+    base="https://github.com/zero-drift-ops/quadletward/releases/download/$VERSION"
+    tarball="quadletward-$VERSION-linux-$ARCH.tar.gz"
+    if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$BOOT_DIR/$tarball" "$base/$tarball"; then
+        echo "install.sh: failed to download $base/$tarball" >&2
+        exit 1
+    fi
+    if ! curl -fsSL --connect-timeout 10 --max-time 120 -o "$BOOT_DIR/SHA256SUMS" "$base/SHA256SUMS"; then
+        echo "install.sh: failed to download $base/SHA256SUMS" >&2
+        exit 1
+    fi
+    awk -v file="$tarball" '$2 == file || $2 == ("*" file) { print }' "$BOOT_DIR/SHA256SUMS" > "$BOOT_DIR/tarball.sha256"
+    lines="$(wc -l < "$BOOT_DIR/tarball.sha256" | tr -d ' ')"
+    if [ "$lines" != "1" ]; then
+        if [ "$lines" = "0" ]; then
+            echo "install.sh: SHA256SUMS missing entry for $tarball" >&2
+        else
+            echo "install.sh: SHA256SUMS has duplicate entries for $tarball" >&2
+        fi
+        exit 1
+    fi
+    if ! (cd "$BOOT_DIR" && sha256sum -c tarball.sha256 >/dev/null 2>&1); then
+        echo "install.sh: checksum verification failed for $tarball" >&2
+        exit 1
+    fi
+    if ! tar -xzf "$BOOT_DIR/$tarball" -C "$BOOT_DIR"; then
+        echo "install.sh: failed to extract $tarball" >&2
+        exit 1
+    fi
+    extracted="$BOOT_DIR/quadletward-$VERSION-linux-$ARCH"
+    for f in install.sh quadletward quadletward.service quadletward.timer config.json.example SHA256SUMS; do
+        if [ ! -f "$extracted/$f" ]; then
+            echo "install.sh: extracted release payload missing $f" >&2
+            exit 1
+        fi
+    done
+    # Run the child in the background so a trapped signal interrupts wait
+    # and lets us kill the direct child before EXIT cleanup removes BOOT_DIR.
+    # Assumes the signal is sent to this process; a grandchild can outlive
+    # the killed child unless the whole process group is signalled.
+    QUADLETWARD_BOOTSTRAPPED=1 sh "$extracted/install.sh" "$@" &
+    BOOT_CHILD=$!
+    if wait "$BOOT_CHILD"; then
+        status=0
+    else
+        status=$?
+    fi
+    BOOT_CHILD=""
+    exit "$status"
+}
+
 # Parse args BEFORE anything else (before root/checksum/install work).
-NO_START=0
 for arg in "$@"; do
     case "$arg" in
-        --no-start) NO_START=1 ;;
-        --help|-h) echo "usage: ./install.sh [--no-start]"; exit 0 ;;
-        *) echo "install.sh: unknown argument: $arg" >&2; echo "usage: ./install.sh [--no-start]" >&2; exit 2 ;;
+        --help|-h) echo "usage: ./install.sh"; exit 0 ;;
+        *) echo "install.sh: unknown argument: $arg (note: --no-start was removed; fresh installs always leave the timer stopped)" >&2; echo "usage: ./install.sh" >&2; exit 2 ;;
     esac
 done
-
-DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$DIR"
 
 if [ "$(id -u)" = "0" ]; then
     echo "install.sh: refusing to run as root" >&2
     exit 1
 fi
+
+# --- Architecture, shared by bootstrap and local install ------------------
+case "$(uname -m)" in
+    x86_64) ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) echo "install.sh: unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+# Local mode iff invoked as install.sh and sits beside the full payload.
+# Five payload files besides the script itself; none -> bootstrap, some -> fail.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+LOCAL_PAYLOAD=0
+if [ "${0##*/}" = "install.sh" ]; then
+    payload_count=0
+    for f in quadletward quadletward.service quadletward.timer config.json.example SHA256SUMS; do
+        if [ -f "$DIR/$f" ]; then
+            payload_count=$((payload_count+1))
+        fi
+    done
+    if [ "$payload_count" = "5" ]; then
+        LOCAL_PAYLOAD=1
+    elif [ "$payload_count" != "0" ]; then
+        echo "install.sh: partial payload in $DIR (found $payload_count of 5 payload files); refusing to bootstrap over it" >&2
+        exit 1
+    fi
+fi
+
+if [ "$LOCAL_PAYLOAD" != "1" ]; then
+    if [ "${QUADLETWARD_BOOTSTRAPPED:-0}" = "1" ]; then
+        echo "install.sh: extracted release payload missing" >&2
+        exit 1
+    fi
+    bootstrap "$@"
+fi
+
+cd "$DIR"
 
 # --- 1. SHA256SUMS first -------------------------------------------------
 if [ ! -f SHA256SUMS ]; then
@@ -69,13 +208,6 @@ if ! sha256sum -c SHA256SUMS; then
     echo "install.sh: SHA256SUMS verification failed" >&2
     exit 1
 fi
-
-# --- 2. Architecture, before replacing anything --------------------------
-case "$(uname -m)" in
-    x86_64) ARCH=amd64 ;;
-    aarch64|arm64) ARCH=arm64 ;;
-    *) echo "install.sh: unsupported architecture $(uname -m)" >&2; exit 1 ;;
-esac
 
 BIN_DIR="$HOME/.local/bin"
 UNIT_DIR="$HOME/.config/systemd/user"
@@ -122,18 +254,19 @@ restore_file() {
 }
 
 restore_timer() {
-    # Preserve the timer's prior active state: active -> start it,
-    # paused/inactive on an existing install -> leave it stopped.
-    if [ "$PRIOR_TIMER_STATE" = "active" ]; then
-        sys start quadletward.timer 2>/dev/null || true
-    elif [ "$HAD_PRIOR" = "1" ]; then
-        sys stop quadletward.timer 2>/dev/null || true
-    else
-        # Fresh-install rollback: this run may have enabled the
-        # timer; with no prior payload files it must end stopped
-        # and disabled so it cannot fire against a missing binary.
+    # Fresh-install rollback (HAD_PRIOR=0) always ends stopped and disabled,
+    # even if a stale timer was active before this run. Existing installs
+    # preserve the timer's prior active state: active -> start it,
+    # paused/inactive -> leave it stopped.
+    if [ "$HAD_PRIOR" = "0" ]; then
+        # With no prior payload files the timer must end stopped and disabled
+        # so a stale enable cannot fire against a missing binary.
         sys stop quadletward.timer 2>/dev/null || true
         sys disable quadletward.timer 2>/dev/null || true
+    elif [ "$PRIOR_TIMER_STATE" = "active" ]; then
+        sys start quadletward.timer 2>/dev/null || true
+    else
+        sys stop quadletward.timer 2>/dev/null || true
     fi
 }
 
@@ -217,29 +350,29 @@ mv -f "$STAGE_DIR/quadletward.timer" "$TIMER_DEST"
 sys daemon-reload
 
 # --- 6. Restore the timer's prior active state -----------------------------
-# --no-start (fresh installs only): leave the timer stopped and NOT
+# Fresh installs (no prior payload) leave the timer stopped and NOT
 # enabled so the operator can configure and sync once manually first.
-# Updates ignore --no-start and preserve prior active/paused state.
-# One case on (NO_START, HAD_PRIOR, PRIOR_TIMER_STATE) decides the
-# timer outcome; active/fresh-enabled fall through to the final echo.
-case "$NO_START:$HAD_PRIOR:$PRIOR_TIMER_STATE" in
-    1:0:*)
+# Updates preserve the prior active/paused state. One case on (HAD_PRIOR,
+# PRIOR_TIMER_STATE) decides the timer outcome; active updates fall through
+# to the final echo.
+case "$HAD_PRIOR:$PRIOR_TIMER_STATE" in
+    0:*)
         sys stop quadletward.timer 2>/dev/null || true
         sys disable quadletward.timer 2>/dev/null || true
         # Timer must NOT be enabled: disable covers a leftover enable
         # symlink from a partially removed install (HAD_PRIOR checks
         # payload files only).
-        echo "quadletward installed ($ARCH); timer left stopped (--no-start, fresh install)"
+        echo "quadletward installed ($ARCH); timer left stopped (fresh install)"
         echo "Configure the repo and root, sync, then enable the timer:"
         echo "  quadletward sync"
         echo "  systemctl --user enable --now quadletward.timer"
         INSTALL_OK=1
         exit 0
         ;;
-    *:*:active)
+    1:active)
         sys enable --now quadletward.timer
         ;;
-    *:1:inactive)
+    1:inactive)
         # Update of an existing install whose timer was paused: keep it paused.
         sys stop quadletward.timer 2>/dev/null || true
         echo "quadletward installed ($ARCH); timer left paused (was inactive before install)"
@@ -247,8 +380,12 @@ case "$NO_START:$HAD_PRIOR:$PRIOR_TIMER_STATE" in
         exit 0
         ;;
     *)
-        # Fresh install: enable the timer.
-        sys enable --now quadletward.timer
+        # Defensive: never enable an unrecognized state.
+        sys stop quadletward.timer 2>/dev/null || true
+        sys disable quadletward.timer 2>/dev/null || true
+        echo "quadletward installed ($ARCH); timer left stopped (prior state $PRIOR_TIMER_STATE)"
+        INSTALL_OK=1
+        exit 0
         ;;
 esac
 

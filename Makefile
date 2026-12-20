@@ -17,6 +17,22 @@ vet:
 
 release:
 	@set -eu; \
+	case "$(VERSION)" in \
+	v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9]) \
+		matches=$$(grep -c '^VERSION="$${QUADLETWARD_VERSION:-[^"]*}"$$' deploy/install.sh || true); \
+		if [ "$$matches" != "1" ]; then \
+			echo "release: deploy/install.sh must contain exactly one default VERSION line (found $$matches)" >&2; exit 1; \
+		fi; \
+		default_version=$$(sed -n 's/^VERSION="$${QUADLETWARD_VERSION:-\([^"]*\)}"$$/\1/p' deploy/install.sh); \
+		if [ "$$default_version" != "$(VERSION)" ]; then \
+			echo "release: VERSION=$(VERSION) differs from deploy/install.sh default $$default_version; bump deploy/install.sh, deploy/install_test.sh and the README tags" >&2; exit 1; \
+		fi; \
+		readme_tags=$$(grep -oE '\bv[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\b' README.md | sort -u || true); \
+		if [ "$$readme_tags" != "$(VERSION)" ]; then \
+			echo "release: README.md release tags must be exactly $(VERSION) (found: $$(printf '%s' "$$readme_tags" | tr '\n' ' ')); bump the README tag mentions" >&2; exit 1; \
+		fi; \
+		;; \
+	esac; \
 	for arch in amd64 arm64; do \
 		stage="dist/release/quadletward-$(VERSION)-linux-$$arch"; \
 		rm -rf "$$stage"; mkdir -p "$$stage"; \

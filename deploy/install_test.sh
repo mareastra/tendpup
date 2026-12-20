@@ -2,22 +2,33 @@
 # SPDX-License-Identifier: MPL-2.0
 # install_test.sh — shell test harness for deploy/install.sh.
 #
-# Uses a fake HOME, a fake `systemctl` and `uname` on PATH, and a fake
-# `quadletward` binary, so no real systemd/user manager is touched.
+# Uses a fake HOME, fake `systemctl`, `uname`, `curl` and `id` on PATH,
+# and a fake `quadletward` binary, so no real systemd/user manager is
+# touched.
 # Cases from the SCENARIOS table below (id, banner, scenario function):
-#   A. Fresh install, timer previously inactive  -> binary+units installed, timer enabled --now.
+#   A. Fresh install, timer previously inactive  -> binary+units installed, timer stopped+disabled, instructions printed.
 #   B. Update, timer previously active           -> timer restored active (enable --now).
 #   C. Update, timer previously paused/inactive  -> timer left paused (no enable --now).
 #   D. Post-stop failure (daemon-reload fails)   -> previous binary+units restored, timer prior state restored.
 #   E. Staged binary fails `version`             -> nothing replaced, timer never stopped.
 #   F. Unsupported arch / SHA mismatch           -> nothing replaced, timer never stopped.
-#   G. Fresh install with --no-start             -> binary+units installed + daemon-reload, timer stopped
-#      and NOT enabled (no enable --now), enable instructions printed.
-#   H. Update with --no-start                    -> flag ignored, prior timer state preserved.
+#   G. Fresh install with stale active timer     -> binary+units installed, timer stopped+disabled, no enable, instructions printed.
+#   H. Unknown argument (--bogus, removed --no-start) -> exits 2, old binary preserved, timer untouched, no download.
 #   I. Installer lock held by another process    -> refuse, nothing replaced, timer never stopped.
 #   J. quadletward.service will not stop (active)   -> drain check refuses to replace files.
 #   K. SHA256SUMS omits a payload                -> exact-manifest check refuses, nothing replaced.
 #   D3. Fresh-install post-stop failure          -> new files removed, timer stopped+disabled.
+#   D4. Fresh-install stale-active post-stop failure -> new files removed, timer stopped+disabled (not started).
+#   L. Bootstrap fresh install via `sh -s`       -> downloads default archive+manifest, installs, timer not enabled, instructions printed, temp cleaned.
+#   M. Bootstrap update with QUADLETWARD_VERSION + aarch64 -> override arm64 URLs, args pass through, prior active timer preserved.
+#   N. Bootstrap checksum mismatch                -> refuses, old binary preserved, timer untouched, temp cleaned.
+#   O. Bootstrap as root                          -> refuses before any download.
+#   P. Bootstrap --help/unknown arg/invalid version -> exits before any download.
+#   Q. Partial payload beside install.sh            -> refuses, no bootstrap/download.
+#   R. Piped stdin with full payload in cwd         -> still bootstraps (not local mode).
+#   S. Bootstrap curl failure                       -> refuses, old install preserved, temp cleaned.
+#   T. Local install via `sh install.sh`            -> installs without downloading.
+#   U. `sh ./install.sh` in empty dir               -> bootstraps pinned release.
 # Exit non-zero on the first failed assertion. One temp root holds a
 # per-scenario subdir; an EXIT trap removes it (set
 # QUADLETWARD_INSTALL_TEST_KEEP=1 to preserve it for inspection).
@@ -30,6 +41,23 @@ TEMP_ROOT="$(mktemp -d)"
 trap 'if [ "${QUADLETWARD_INSTALL_TEST_KEEP:-0}" = "1" ]; then echo "kept $TEMP_ROOT" >&2; else rm -rf "$TEMP_ROOT"; fi' EXIT
 SCN=0
 
+DEFAULT_VERSION="$(sed -n "s/^VERSION=\"\${QUADLETWARD_VERSION:-\(.*\)}\"\$/\\1/p" "$ROOT/install.sh")"
+if [ -z "$DEFAULT_VERSION" ]; then
+    echo "could not extract default VERSION from deploy/install.sh" >&2
+    exit 1
+fi
+# Guard against a drifted pin: update this literal (and README tags) when
+# bumping VERSION for a release, per the README release checklist.
+EXPECTED_DEFAULT_VERSION="v2026.12.20.01"
+if [ "$DEFAULT_VERSION" != "$EXPECTED_DEFAULT_VERSION" ]; then
+    echo "deploy/install.sh default VERSION ($DEFAULT_VERSION) != EXPECTED_DEFAULT_VERSION ($EXPECTED_DEFAULT_VERSION); update deploy/install_test.sh when bumping the pin" >&2
+    exit 1
+fi
+README_TAGS="$(grep -oE '\bv[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{2}\b' "$ROOT/../README.md" | sort -u)"
+if [ "$README_TAGS" != "$DEFAULT_VERSION" ]; then
+    echo "README.md release tags ($README_TAGS) != deploy/install.sh default VERSION ($DEFAULT_VERSION); bump README tag mentions" >&2
+    exit 1
+fi
 fail() {
     echo "FAIL: $1" >&2
     exit 1
@@ -44,8 +72,11 @@ setup() {
     UNIT_DIR="$HOME_DIR/.config/systemd/user"
     FAKEBIN="$WORK/fakebin"
     LOG="$WORK/systemctl.log"
-    mkdir -p "$BIN_DIR" "$UNIT_DIR" "$FAKEBIN" "$WORK/pkg"
+    CURL_LOG="$WORK/curl.log"
+    mkdir -p "$BIN_DIR" "$UNIT_DIR" "$FAKEBIN" "$WORK/pkg" "$WORK/tmp"
     : > "$LOG"
+    : > "$CURL_LOG"
+    TMPDIR="$WORK/tmp"
     echo "${1:-inactive}" > "$WORK/timer-state"
     echo inactive > "$WORK/service-state"
 
@@ -89,6 +120,51 @@ if [ "${1:-}" = "-m" ]; then echo "${FAKE_UNAME_M:-x86_64}"; else echo "fake-una
 EOS
     chmod +x "$FAKEBIN/uname"
 
+    # Fake id: honours FAKE_ID_U (default 1000, non-root).
+    cat > "$FAKEBIN/id" <<'EOS'
+#!/bin/bash
+if [ "${1:-}" = "-u" ]; then echo "${FAKE_ID_U:-1000}"; else echo "fake-id $*"; fi
+EOS
+    chmod +x "$FAKEBIN/id"
+
+    # Fake curl: logs argv to $CURL_LOG, parses -o <path> and URL,
+    # serves the basename from $WORK/release/. FAKE_CURL_EXIT forces failure.
+    cat > "$FAKEBIN/curl" <<'EOS'
+#!/bin/bash
+echo "curl $*" >> "$CURL_LOG"
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o)
+            shift
+            out="${1:-}"
+            ;;
+        --connect-timeout|--max-time)
+            shift
+            ;;
+        http://*|https://*)
+            url="$1"
+            ;;
+    esac
+    shift
+done
+if [ -n "${FAKE_CURL_EXIT:-}" ] && [ "$FAKE_CURL_EXIT" != "0" ]; then
+    exit "$FAKE_CURL_EXIT"
+fi
+if [ -z "$out" ] || [ -z "$url" ]; then
+    echo "fake curl: expected -o <path> and URL" >&2
+    exit 2
+fi
+src="$WORK/release/$(basename "$url")"
+if [ ! -f "$src" ]; then
+    echo "fake curl: missing fixture $src" >&2
+    exit 22
+fi
+cp "$src" "$out"
+EOS
+    chmod +x "$FAKEBIN/curl"
+
     # Package dir mimicking the release tarball contents. The checksum
     # fixture mirrors `make release`: all five payload files are summed.
     cp "$ROOT/install.sh" "$WORK/pkg/install.sh"
@@ -99,7 +175,7 @@ EOS
     (cd "$WORK/pkg" && sha256sum quadletward quadletward.service quadletward.timer install.sh config.json.example > SHA256SUMS)
 
     # Reset fake PATH from the saved base (never accumulate prepends).
-    export HOME="$HOME_DIR" PATH="$FAKEBIN:$BASE_PATH" WORK LOG
+    export HOME="$HOME_DIR" PATH="$FAKEBIN:$BASE_PATH" WORK LOG CURL_LOG TMPDIR
     export FAKE_RELOAD_EXIT=0 FAKE_UNAME_M=x86_64
 }
 
@@ -126,6 +202,32 @@ run_install() {
     (cd "$WORK/pkg" && ./install.sh "$@")
 }
 
+prepare_bootstrap() {
+    mkdir -p "$WORK/bootstrap" "$WORK/cwd"
+    cp "$ROOT/install.sh" "$WORK/bootstrap/install.sh"
+}
+
+run_bootstrap() {
+    (cd "$WORK/cwd" && sh -s -- "$@" < "$WORK/bootstrap/install.sh")
+}
+
+build_release() {
+    # $1 = version tag, $2 = arch; writes tarball + outer SHA256SUMS line.
+    version="$1"
+    arch="$2"
+    stage="$WORK/release-stage/quadletward-$version-linux-$arch"
+    rm -rf "$WORK/release-stage"
+    mkdir -p "$stage" "$WORK/release"
+    cp "$ROOT/install.sh" "$stage/install.sh"
+    cp "$ROOT/systemd/quadletward.service" "$stage/quadletward.service"
+    cp "$ROOT/systemd/quadletward.timer" "$stage/quadletward.timer"
+    cp "$ROOT/config.json.example" "$stage/config.json.example"
+    make_binary "$stage/quadletward" "new"
+    (cd "$stage" && sha256sum quadletward quadletward.service quadletward.timer install.sh config.json.example > SHA256SUMS)
+    COPYFILE_DISABLE=1 tar -czf "$WORK/release/quadletward-$version-linux-$arch.tar.gz" -C "$WORK/release-stage" "quadletward-$version-linux-$arch"
+    (cd "$WORK/release" && sha256sum "quadletward-$version-linux-$arch.tar.gz" >> SHA256SUMS)
+}
+
 # Single grep assertion; assert_contains and assert_content alias it.
 _assert_in_file() {
     grep -q "$2" "$1" || fail "$3 (missing '$2' in $1: $(cat "$1"))"
@@ -144,11 +246,16 @@ preinstall_old() {
 
 scenario_A() {
     setup inactive
-    run_install || fail "A: fresh install exit != 0"
+    OUT="$(run_install 2>&1)" || fail "A: fresh install exit != 0"
+    [ ! -s "$CURL_LOG" ] || fail "A: local install must not download"
     assert_content "$BIN_DIR/quadletward" "quadletward new" "A: new binary installed"
     assert_content "$UNIT_DIR/quadletward.service" "quadletward" "A: service installed"
-    assert_contains "$LOG" "enable --now quadletward.timer" "A: timer enabled"
-    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "A: timer should be active"
+    assert_contains "$LOG" "daemon-reload" "A: daemon-reload ran"
+    assert_contains "$LOG" "disable quadletward.timer" "A: timer disabled"
+    assert_not_contains "$LOG" "enable --now quadletward.timer" "A: timer must not be enabled"
+    assert_not_contains "$LOG" "systemctl --user enable" "A: timer must not be enabled"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "A: timer should be inactive"
+    printf '%s' "$OUT" | grep -q "enable --now quadletward.timer" || fail "A: enable instructions missing (output: $OUT)"
     PASS=$((PASS+1))
 }
 
@@ -205,6 +312,21 @@ scenario_D3() {
     PASS=$((PASS+1))
 }
 
+scenario_D4() {
+    # Fresh install (no prior payload) with a stale active timer state and a
+    # post-stop failure: rollback must stop+disable, never start the timer,
+    # and remove the new files.
+    setup active
+    FAKE_RELOAD_EXIT=1 run_install && fail "D4: fresh install with stale active timer should fail when daemon-reload fails"
+    [ ! -e "$BIN_DIR/quadletward" ] || fail "D4: new binary must be removed on fresh rollback"
+    [ ! -e "$UNIT_DIR/quadletward.service" ] || fail "D4: new service must be removed on fresh rollback"
+    [ ! -e "$UNIT_DIR/quadletward.timer" ] || fail "D4: new timer must be removed on fresh rollback"
+    assert_contains "$LOG" "disable quadletward.timer" "D4: timer must be disabled on fresh rollback"
+    assert_not_contains "$LOG" "start quadletward.timer" "D4: timer must not be started on fresh rollback"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "D4: timer should end inactive after rollback"
+    PASS=$((PASS+1))
+}
+
 scenario_E() {
     setup active
     preinstall_old
@@ -237,14 +359,18 @@ scenario_F2() {
 }
 
 scenario_G() {
-    setup inactive
-    OUT="$(run_install --no-start 2>&1)" || fail "G: fresh --no-start install exit != 0"
+    # Fresh install (no prior payload) with a stale active timer state:
+    # must stop and disable it rather than enable it.
+    setup active
+    OUT="$(run_install 2>&1)" || fail "G: fresh install with stale active timer exit != 0"
     assert_content "$BIN_DIR/quadletward" "quadletward new" "G: new binary installed"
     assert_content "$UNIT_DIR/quadletward.service" "quadletward" "G: service installed"
     assert_contains "$LOG" "daemon-reload" "G: daemon-reload ran"
-    assert_not_contains "$LOG" "enable --now quadletward.timer" "G: timer must not be enabled with --no-start"
-    assert_not_contains "$LOG" "systemctl enable" "G: timer must not be enabled with --no-start"
-    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "G: timer should stay inactive"
+    assert_contains "$LOG" "stop quadletward.timer" "G: stale timer stopped"
+    assert_contains "$LOG" "disable quadletward.timer" "G: stale timer disabled"
+    assert_not_contains "$LOG" "enable --now quadletward.timer" "G: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "systemctl --user enable" "G: timer must not be enabled on fresh install"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "G: timer should be inactive"
     printf '%s' "$OUT" | grep -q "enable --now quadletward.timer" || fail "G: enable instructions missing (output: $OUT)"
     PASS=$((PASS+1))
 }
@@ -252,10 +378,22 @@ scenario_G() {
 scenario_H() {
     setup active
     preinstall_old
-    run_install --no-start || fail "H: update --no-start exit != 0"
-    assert_content "$BIN_DIR/quadletward" "quadletward new" "H: new binary installed"
-    assert_contains "$LOG" "enable --now quadletward.timer" "H: update ignores --no-start, timer re-enabled"
-    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "H: timer should be active"
+    run_install --bogus >/dev/null 2>&1
+    status=$?
+    [ "$status" = "2" ] || fail "H: unknown argument exit $status != 2"
+    assert_content "$BIN_DIR/quadletward" "quadletward old" "H: old binary preserved"
+    assert_not_contains "$LOG" "stop quadletward.timer" "H: timer must not be stopped"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "H: timer state untouched"
+    [ ! -s "$CURL_LOG" ] || fail "H: unknown argument must not download"
+    # Regression lock: the removed --no-start flag must still be rejected as
+    # an unknown argument before any download or install work.
+    run_install --no-start >/dev/null 2>&1
+    status=$?
+    [ "$status" = "2" ] || fail "H: removed --no-start exit $status != 2"
+    assert_content "$BIN_DIR/quadletward" "quadletward old" "H: old binary preserved after --no-start"
+    assert_not_contains "$LOG" "stop quadletward.timer" "H: timer must not be stopped by --no-start"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "H: timer state untouched after --no-start"
+    [ ! -s "$CURL_LOG" ] || fail "H: --no-start must not download"
     PASS=$((PASS+1))
 }
 
@@ -302,10 +440,158 @@ scenario_K() {
     PASS=$((PASS+1))
 }
 
+scenario_L() {
+    setup inactive
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(run_bootstrap 2>&1)" || fail "L: bootstrap fresh install exit != 0"
+    assert_contains "$CURL_LOG" "https://github.com/zero-drift-ops/quadletward/releases/download/$DEFAULT_VERSION/quadletward-$DEFAULT_VERSION-linux-amd64.tar.gz" "L: bootstrap downloads default amd64 tarball"
+    assert_contains "$CURL_LOG" "https://github.com/zero-drift-ops/quadletward/releases/download/$DEFAULT_VERSION/SHA256SUMS" "L: bootstrap downloads release SHA256SUMS"
+    assert_contains "$CURL_LOG" "connect-timeout 10 --max-time 120" "L: bootstrap curl has timeouts"
+    assert_content "$BIN_DIR/quadletward" "quadletward new" "L: new binary installed"
+    assert_not_contains "$LOG" "enable --now quadletward.timer" "L: timer must not be enabled on fresh install"
+    assert_not_contains "$LOG" "systemctl --user enable" "L: timer must not be enabled on fresh install"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "L: timer should stay inactive"
+    printf '%s' "$OUT" | grep -q "bootstrapping quadletward $DEFAULT_VERSION (linux-amd64)" || fail "L: bootstrap version/arch not printed (output: $OUT)"
+    printf '%s' "$OUT" | grep -q "enable --now quadletward.timer" || fail "L: enable instructions missing (output: $OUT)"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "L: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_M() {
+    setup active
+    preinstall_old
+    prepare_bootstrap
+    OVERRIDE="v2099.01.02.03"
+    build_release "$OVERRIDE" arm64
+    OUT="$(cd "$WORK/cwd" && QUADLETWARD_VERSION="$OVERRIDE" FAKE_UNAME_M=aarch64 sh -s < "$WORK/bootstrap/install.sh" 2>&1)" || fail "M: bootstrap update exit != 0"
+    assert_contains "$CURL_LOG" "https://github.com/zero-drift-ops/quadletward/releases/download/$OVERRIDE/quadletward-$OVERRIDE-linux-arm64.tar.gz" "M: bootstrap downloads override arm64 tarball"
+    assert_contains "$CURL_LOG" "https://github.com/zero-drift-ops/quadletward/releases/download/$OVERRIDE/SHA256SUMS" "M: bootstrap downloads override SHA256SUMS"
+    assert_not_contains "$CURL_LOG" "$DEFAULT_VERSION" "M: bootstrap must not use default version"
+    assert_content "$BIN_DIR/quadletward" "quadletward new" "M: new binary installed"
+    assert_contains "$LOG" "enable --now quadletward.timer" "M: update re-enables timer"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "M: timer should be active"
+    printf '%s' "$OUT" | grep -q "installed (arm64)" || fail "M: arm64 arch not printed (output: $OUT)"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "M: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_N() {
+    setup active
+    preinstall_old
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    echo "tamper" >> "$WORK/release/quadletward-$DEFAULT_VERSION-linux-amd64.tar.gz"
+    OUT="$(run_bootstrap 2>&1)" && fail "N: bootstrap should fail on checksum mismatch"
+    printf '%s' "$OUT" | grep -q "checksum verification failed" || fail "N: checksum failure not reported (output: $OUT)"
+    assert_content "$BIN_DIR/quadletward" "quadletward old" "N: old binary preserved"
+    assert_not_contains "$LOG" "stop quadletward.timer" "N: timer must never be stopped"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "N: timer state untouched"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "N: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_O() {
+    setup inactive
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(cd "$WORK/cwd" && FAKE_ID_U=0 sh -s < "$WORK/bootstrap/install.sh" 2>&1)" && fail "O: root bootstrap should fail"
+    printf '%s' "$OUT" | grep -q "refusing to run as root" || fail "O: root refusal not reported (output: $OUT)"
+    [ ! -s "$CURL_LOG" ] || fail "O: root refusal must happen before any curl call"
+    [ ! -e "$BIN_DIR/quadletward" ] || fail "O: nothing installed as root"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "O: no temp dir created"
+    PASS=$((PASS+1))
+}
+
+scenario_P() {
+    setup inactive
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(run_bootstrap --help 2>&1)" || fail "P: --help exit != 0"
+    printf '%s' "$OUT" | grep -q "usage:" || fail "P: --help usage missing (output: $OUT)"
+    [ ! -s "$CURL_LOG" ] || fail "P: --help must not download"
+    run_bootstrap --bogus >/dev/null 2>&1
+    status=$?
+    [ "$status" = "2" ] || fail "P: unknown argument exit $status != 2"
+    [ ! -s "$CURL_LOG" ] || fail "P: unknown argument must not download"
+    OUT="$(cd "$WORK/cwd" && QUADLETWARD_VERSION=bad sh -s < "$WORK/bootstrap/install.sh" 2>&1)" && fail "P: invalid QUADLETWARD_VERSION should fail"
+    printf '%s' "$OUT" | grep -q "invalid QUADLETWARD_VERSION" || fail "P: invalid version not reported (output: $OUT)"
+    OUT="$(cd "$WORK/cwd" && QUADLETWARD_VERSION='../v2026.12.20.01' sh -s < "$WORK/bootstrap/install.sh" 2>&1)" && fail "P: path-traversal QUADLETWARD_VERSION should fail"
+    printf '%s' "$OUT" | grep -q "invalid QUADLETWARD_VERSION" || fail "P: path-traversal version not reported (output: $OUT)"
+    OUT="$(cd "$WORK/cwd" && QUADLETWARD_VERSION='v2026.12.20.01/../../x' sh -s < "$WORK/bootstrap/install.sh" 2>&1)" && fail "P: slash QUADLETWARD_VERSION should fail"
+    printf '%s' "$OUT" | grep -q "invalid QUADLETWARD_VERSION" || fail "P: slash version not reported (output: $OUT)"
+    [ ! -s "$CURL_LOG" ] || fail "P: invalid version must not download"
+    PASS=$((PASS+1))
+}
+
+scenario_Q() {
+    setup active
+    preinstall_old
+    rm -f "$WORK/pkg/SHA256SUMS"
+    OUT="$(run_install 2>&1)" && fail "Q: partial payload install should fail"
+    printf '%s' "$OUT" | grep -q "partial payload in" || fail "Q: partial payload not reported (output: $OUT)"
+    [ ! -s "$CURL_LOG" ] || fail "Q: partial payload must not bootstrap/download"
+    assert_content "$BIN_DIR/quadletward" "quadletward old" "Q: old binary preserved"
+    assert_not_contains "$LOG" "stop quadletward.timer" "Q: timer must never be stopped"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "Q: timer state untouched"
+    PASS=$((PASS+1))
+}
+
+scenario_R() {
+    setup inactive
+    prepare_bootstrap
+    cp -a "$WORK/pkg/." "$WORK/cwd/"
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(run_bootstrap 2>&1)" || fail "R: piped bootstrap with payload in cwd exit != 0"
+    assert_contains "$CURL_LOG" "https://github.com/zero-drift-ops/quadletward/releases/download/$DEFAULT_VERSION/quadletward-$DEFAULT_VERSION-linux-amd64.tar.gz" "R: piped invocation must bootstrap despite payload in cwd"
+    assert_content "$BIN_DIR/quadletward" "quadletward new" "R: new binary installed"
+    assert_not_contains "$LOG" "enable --now quadletward.timer" "R: timer must not be enabled on fresh install"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "R: timer should stay inactive"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "R: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_S() {
+    setup active
+    preinstall_old
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(FAKE_CURL_EXIT=22 run_bootstrap 2>&1)" && fail "S: bootstrap curl failure should fail"
+    printf '%s' "$OUT" | grep -q "failed to download" || fail "S: curl failure not reported (output: $OUT)"
+    assert_content "$BIN_DIR/quadletward" "quadletward old" "S: old binary preserved"
+    assert_not_contains "$LOG" "stop quadletward.timer" "S: timer must never be stopped"
+    [ "$(cat "$WORK/timer-state")" = "active" ] || fail "S: timer state untouched"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "S: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
+scenario_T() {
+    setup inactive
+    OUT="$(cd "$WORK/pkg" && sh install.sh 2>&1)" || fail "T: local sh install.sh exit != 0"
+    [ ! -s "$CURL_LOG" ] || fail "T: local sh install.sh must not download"
+    assert_content "$BIN_DIR/quadletward" "quadletward new" "T: new binary installed"
+    assert_not_contains "$LOG" "systemctl --user enable" "T: timer must not be enabled on fresh install"
+    [ "$(cat "$WORK/timer-state")" = "inactive" ] || fail "T: timer should stay inactive"
+    PASS=$((PASS+1))
+}
+
+scenario_U() {
+    setup inactive
+    prepare_bootstrap
+    mkdir -p "$WORK/emptydir"
+    cp "$ROOT/install.sh" "$WORK/emptydir/install.sh"
+    build_release "$DEFAULT_VERSION" amd64
+    OUT="$(cd "$WORK/emptydir" && sh ./install.sh 2>&1)" || fail "U: sh ./install.sh in empty dir exit != 0"
+    assert_contains "$CURL_LOG" "https://github.com/zero-drift-ops/quadletward/releases/download/$DEFAULT_VERSION/quadletward-$DEFAULT_VERSION-linux-amd64.tar.gz" "U: install.sh with no payload must bootstrap pinned release"
+    assert_content "$BIN_DIR/quadletward" "quadletward new" "U: new binary installed"
+    assert_not_contains "$LOG" "systemctl --user enable" "U: timer must not be enabled on fresh install"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "U: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
 # Table of scenarios: id | banner | function. Banner text is the
 # user-visible "=== <id>: <banner> ===" output; keep it stable.
 SCENARIOS=(
-    "A|fresh install enables timer|scenario_A"
+    "A|fresh install leaves timer stopped and disabled|scenario_A"
     "B|update with timer active restores active|scenario_B"
     "C|update with timer paused stays paused|scenario_C"
     "D|daemon-reload failure rolls back (timer was active)|scenario_D"
@@ -313,12 +599,23 @@ SCENARIOS=(
     "E|staged binary failing version replaces nothing|scenario_E"
     "F1|unsupported arch replaces nothing|scenario_F1"
     "F2|SHA mismatch replaces nothing|scenario_F2"
-    "G|fresh install --no-start leaves timer stopped and not enabled|scenario_G"
-    "H|update + --no-start ignores the flag (active stays active)|scenario_H"
+    "G|fresh install with stale active timer stops and disables it|scenario_G"
+    "H|unknown argument exits 2 before touching install|scenario_H"
     "I|installer lock held refuses concurrent install|scenario_I"
     "J|service that will not stop refuses to replace files|scenario_J"
     "K|manifest omitting a payload refuses to install|scenario_K"
     "D3|fresh-install failure removes new files and disables timer|scenario_D3"
+    "D4|fresh-install stale-active failure removes new files and disables timer|scenario_D4"
+    "L|bootstrap fresh install via sh -s|scenario_L"
+    "M|bootstrap update honours QUADLETWARD_VERSION and arm64|scenario_M"
+    "N|bootstrap checksum mismatch refuses and cleans up|scenario_N"
+    "O|bootstrap root refusal before any download|scenario_O"
+    "P|bootstrap argument and version validation before download|scenario_P"
+    "Q|partial payload beside install.sh refuses without bootstrap|scenario_Q"
+    "R|piped stdin with payload in cwd still bootstraps|scenario_R"
+    "S|bootstrap curl failure preserves old install and cleans up|scenario_S"
+    "T|local payload works via sh install.sh|scenario_T"
+    "U|sh ./install.sh in empty dir bootstraps pinned release|scenario_U"
 )
 
 for row in "${SCENARIOS[@]}"; do
