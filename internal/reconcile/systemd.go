@@ -21,9 +21,9 @@ import (
 // Per-verb systemd timeouts. start/restart use --no-block and only wait for
 // the enqueue RPC, so long image pulls never hold sync.lock: pending state is
 // persisted before enqueue and later ticks confirm a new invocation ID. stop
-// still blocks (TimeoutStopSec defaults to 90s; allow 100s). Quadlet
-// TimeoutStartSec is assumed to be at most 270s, cancelling a stuck pull before
-// Podman's external 300s pull cap; cached layers resume on the next tick.
+// still blocks (TimeoutStopSec defaults to 90s; allow 100s). Images for changed
+// groups are pulled in background transient units (see podman.go) and later
+// ticks observe completion, while the old containers keep running.
 var (
 	queryTimeout        = 15 * time.Second
 	daemonReloadTimeout = 30 * time.Second

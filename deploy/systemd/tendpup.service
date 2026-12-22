@@ -7,8 +7,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 TimeoutStartSec=300s
-# Budget: fetch 60 + reload 30 + stop 100 + enqueue 30 = 220s single-unit worst
-# case; per-unit inspect/local git slack fits in the remaining 80s. Multi-unit or
-# multi-stop syncs can exceed 300s and be killed mid-sync, but self-heal on the
-# next tick (state is saved before stops/enqueues).
+# Approximate single-unit budget: fetch 60 + reload 30 + stop 100 + enqueue 30
+# = 220s before per-unit inspect/checkNative/Blob work and other local
+# overhead; the remaining margin is not guaranteed. Image pulls run in
+# background transient units and no longer consume the sync budget.
 ExecStart=%h/.local/bin/tendpup sync
