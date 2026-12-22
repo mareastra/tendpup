@@ -211,28 +211,82 @@ func TestSystemdTimeout(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	oldTimeout := commandTimeout
-	commandTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { commandTimeout = oldTimeout })
+
+	oldQuery, oldReload, oldStop, oldStart, oldRestart := queryTimeout, daemonReloadTimeout, stopTimeout, startTimeout, restartTimeout
+	t.Cleanup(func() {
+		queryTimeout, daemonReloadTimeout, stopTimeout, startTimeout, restartTimeout = oldQuery, oldReload, oldStop, oldStart, oldRestart
+	})
+	queryTimeout = 100 * time.Millisecond
+	daemonReloadTimeout = 100 * time.Millisecond
+	stopTimeout = 100 * time.Millisecond
+	startTimeout = 100 * time.Millisecond
+	restartTimeout = 100 * time.Millisecond
 
 	checks := []struct {
 		name string
 		fn   func() error
 	}{
 		{"inspect", func() error { _, err := (systemd{}).inspect("web.service"); return err }},
-		{"action", func() error { return (systemd{}).action("start", "web.service") }},
 		{"checkNative", func() error { return (systemd{}).checkNative(map[string]bool{"web.service": true}) }},
+		{"action start", func() error { return (systemd{}).action("start", "web.service") }},
+		{"action restart", func() error { return (systemd{}).action("restart", "web.service") }},
+		{"action stop", func() error { return (systemd{}).action("stop", "web.service") }},
+		{"action daemon-reload", func() error { return (systemd{}).action("daemon-reload") }},
 	}
 	for _, tc := range checks {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
 			err := tc.fn()
-			if err == nil || !strings.Contains(err.Error(), "timeout") || !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s error = %v, want timeout", tc.name, err)
+			if err == nil || !strings.Contains(err.Error(), "timeout") || !strings.Contains(err.Error(), "100ms") || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("%s error = %v, want timeout after 100ms", tc.name, err)
 			}
 			if elapsed := time.Since(start); elapsed > 2*time.Second {
 				t.Fatalf("%s timeout took %s", tc.name, elapsed)
 			}
 		})
+	}
+}
+
+func TestActionTimeoutPerVerb(t *testing.T) {
+	if startTimeout < 900*time.Second || restartTimeout < 900*time.Second || daemonReloadTimeout < 60*time.Second || stopTimeout < 120*time.Second {
+		t.Fatalf("unexpected default timeouts: start=%s restart=%s daemon-reload=%s stop=%s", startTimeout, restartTimeout, daemonReloadTimeout, stopTimeout)
+	}
+	if actionTimeout("unknown") != queryTimeout {
+		t.Fatalf("unknown verb timeout = %s, want queryTimeout %s", actionTimeout("unknown"), queryTimeout)
+	}
+
+	bin := t.TempDir()
+	script := filepath.Join(bin, "systemctl")
+	write(t, script, "#!/bin/sh\nexec sleep 2\n")
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	oldQuery, oldReload, oldStop, oldStart, oldRestart := queryTimeout, daemonReloadTimeout, stopTimeout, startTimeout, restartTimeout
+	t.Cleanup(func() {
+		queryTimeout, daemonReloadTimeout, stopTimeout, startTimeout, restartTimeout = oldQuery, oldReload, oldStop, oldStart, oldRestart
+	})
+	queryTimeout = 100 * time.Millisecond
+	daemonReloadTimeout = 5 * time.Second
+	stopTimeout = 5 * time.Second
+	startTimeout = 5 * time.Second
+	restartTimeout = 5 * time.Second
+
+	start := time.Now()
+	if err := (systemd{}).action("restart", "web.service"); err != nil {
+		t.Fatalf("action restart: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 2*time.Second {
+		t.Fatalf("action restart returned after %s, want >= 2s", elapsed)
+	}
+
+	start = time.Now()
+	_, err := (systemd{}).inspect("web.service")
+	if err == nil || !strings.Contains(err.Error(), "timeout") || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("inspect error = %v, want timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("inspect timeout took %s", elapsed)
 	}
 }

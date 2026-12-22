@@ -99,7 +99,7 @@ Changing `app/config/app.env` restarts both `web.service` and `worker.service`, 
 
 ## Operate and recover
 
-A sync fetches the default branch and validates the layout before changing services. It stops removed containers, mirrors group files, reloads systemd when needed and starts desired containers that are stopped. It also repairs local file drift. Only a successful sync advances the recorded commit; a concurrent sync fails rather than queuing.
+A sync fetches the default branch and validates the layout before changing services. It stops removed containers, mirrors group files, reloads systemd when needed and starts desired containers that are stopped. It also repairs local file drift. Only a successful sync advances the recorded commit; a concurrent sync fails rather than queuing. A large image pull can keep a sync running for several minutes: service-launched syncs are bounded by `tendpup.service` `TimeoutStartSec`, while manual `tendpup sync` runs are bounded by per-action timeouts.
 
 **A failed fetch or missing root is not a request to delete workloads.** To make an intentional change:
 

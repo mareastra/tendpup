@@ -18,7 +18,33 @@ import (
 	"unicode/utf8"
 )
 
-var commandTimeout = 15 * time.Second
+// Per-verb systemd timeouts. A Quadlet pull can hold start/restart for up to
+// TimeoutStartSec=900 (plus default TimeoutStopSec=90 on restart), so a hung
+// pull can keep sync.lock held for up to ~17 minutes per restart (total service
+// cap 1500s/25min). The timer will not overlap a running sync, and a concurrent
+// manual sync fails with "sync already running".
+var (
+	queryTimeout        = 15 * time.Second
+	daemonReloadTimeout = 60 * time.Second
+	stopTimeout         = 120 * time.Second
+	startTimeout        = 930 * time.Second  // 900 + 30 grace
+	restartTimeout      = 1020 * time.Second // 90 default stop + 900 + 30
+)
+
+func actionTimeout(verb string) time.Duration {
+	switch verb {
+	case "start":
+		return startTimeout
+	case "restart":
+		return restartTimeout
+	case "stop":
+		return stopTimeout
+	case "daemon-reload":
+		return daemonReloadTimeout
+	default:
+		return queryTimeout
+	}
+}
 
 var systemQuadletRoots = []string{
 	"/etc/containers/systemd/users",
@@ -121,7 +147,8 @@ func (systemd) inspect(unit string) (status, error) {
 
 func (systemd) action(verb string, units ...string) error {
 	args := append([]string{"--user", verb, "--"}, units...)
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	timeout := actionTimeout(verb)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	var stderr bytes.Buffer
@@ -131,7 +158,7 @@ func (systemd) action(verb string, units ...string) error {
 		return nil
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		err = fmt.Errorf("timeout after %s: %w", commandTimeout, context.DeadlineExceeded)
+		err = fmt.Errorf("timeout after %s: %w", timeout, context.DeadlineExceeded)
 	}
 	if msg := sanitizeStderr(stderr.String()); msg != "" {
 		return fmt.Errorf("systemctl --user %s %s: %s: %w", verb, strings.Join(units, " "), msg, err)
@@ -140,11 +167,11 @@ func (systemd) action(verb string, units ...string) error {
 }
 
 func commandOutput(name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, name, args...).Output()
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return out, fmt.Errorf("%s timeout after %s: %w", name, commandTimeout, context.DeadlineExceeded)
+		return out, fmt.Errorf("%s timeout after %s: %w", name, queryTimeout, context.DeadlineExceeded)
 	}
 	return out, err
 }
