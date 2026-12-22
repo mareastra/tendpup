@@ -49,7 +49,7 @@
 #     file on the same filesystem), never by writing in place.
 set -eu
 
-VERSION="${TENDPUP_VERSION:-v2026.12.20.06}"
+VERSION="${TENDPUP_VERSION:-v2026.12.22.01}"
 PAYLOAD_FILES="config.json.example install.sh tendpup tendpup.service tendpup.timer uninstall.sh"
 
 # Single systemctl --user entry point (preserves argv exactly).
