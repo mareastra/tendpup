@@ -18,17 +18,18 @@ import (
 	"unicode/utf8"
 )
 
-// Per-verb systemd timeouts. A Quadlet pull can hold start/restart for up to
-// TimeoutStartSec=900 (plus default TimeoutStopSec=90 on restart), so a hung
-// pull can keep sync.lock held for up to ~17 minutes per restart (total service
-// cap 1500s/25min). The timer will not overlap a running sync, and a concurrent
-// manual sync fails with "sync already running".
+// Per-verb systemd timeouts. start/restart use --no-block and only wait for
+// the enqueue RPC, so long image pulls never hold sync.lock: pending state is
+// persisted before enqueue and later ticks confirm a new invocation ID. stop
+// still blocks (TimeoutStopSec defaults to 90s; allow 100s). Quadlet
+// TimeoutStartSec is assumed to be at most 270s, cancelling a stuck pull before
+// Podman's external 300s pull cap; cached layers resume on the next tick.
 var (
 	queryTimeout        = 15 * time.Second
-	daemonReloadTimeout = 60 * time.Second
-	stopTimeout         = 120 * time.Second
-	startTimeout        = 930 * time.Second  // 900 + 30 grace
-	restartTimeout      = 1020 * time.Second // 90 default stop + 900 + 30
+	daemonReloadTimeout = 30 * time.Second
+	stopTimeout         = 100 * time.Second
+	startTimeout        = 30 * time.Second
+	restartTimeout      = 30 * time.Second
 )
 
 func actionTimeout(verb string) time.Duration {
@@ -52,8 +53,10 @@ var systemQuadletRoots = []string{
 }
 
 type status struct {
-	source string
-	active bool
+	source     string
+	active     bool
+	busy       bool
+	invocation string
 }
 
 func isActiveState(state string) bool {
@@ -115,7 +118,7 @@ func (systemd) checkNative(names map[string]bool) error {
 }
 
 func (systemd) inspect(unit string) (status, error) {
-	out, err := commandOutput("systemctl", "--user", "show", "--property=LoadState,ActiveState,SourcePath,FragmentPath", "--", unit)
+	out, err := commandOutput("systemctl", "--user", "show", "--property=LoadState,ActiveState,SourcePath,FragmentPath,InvocationID,ActiveEnterTimestampMonotonic", "--", unit)
 	props := map[string]string{}
 	for _, line := range strings.Split(string(out), "\n") {
 		k, v, ok := strings.Cut(line, "=")
@@ -136,17 +139,28 @@ func (systemd) inspect(unit string) (status, error) {
 	if props["LoadState"] != "loaded" {
 		return status{}, fmt.Errorf("cannot manage %s (load state %q)", unit, props["LoadState"])
 	}
+	activeState := props["ActiveState"]
+	invocation := props["InvocationID"]
+	if invocation == "" {
+		invocation = props["ActiveEnterTimestampMonotonic"]
+	}
+	busy := isActiveState(activeState) && activeState != "active"
 	source := props["SourcePath"]
 	if isGeneratorDir(filepath.Dir(props["FragmentPath"])) {
 		if source != "" {
-			return status{source, isActiveState(props["ActiveState"])}, nil
+			return status{source: source, active: isActiveState(activeState), busy: busy, invocation: invocation}, nil
 		}
 	}
 	return status{}, fmt.Errorf("%s conflicts with existing service %q", unit, props["FragmentPath"])
 }
 
 func (systemd) action(verb string, units ...string) error {
-	args := append([]string{"--user", verb, "--"}, units...)
+	args := []string{"--user"}
+	if verb == "start" || verb == "restart" {
+		args = append(args, "--no-block")
+	}
+	args = append(args, verb, "--")
+	args = append(args, units...)
 	timeout := actionTimeout(verb)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

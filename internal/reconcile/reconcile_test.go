@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ type testManager struct {
 	units   map[string]status
 	actions []string
 	fail    string
+	seq     int
 }
 
 func (m *testManager) checkNative(map[string]bool) error   { return nil }
@@ -37,7 +39,7 @@ func (m *testManager) action(verb string, units ...string) error {
 		err := filepath.WalkDir(m.root, func(path string, d fs.DirEntry, err error) error {
 			if err == nil && !d.IsDir() && filepath.Ext(path) == ".container" {
 				unit := serviceFor(path)
-				next[unit] = status{source: path, active: m.units[unit].active}
+				next[unit] = status{source: path, active: m.units[unit].active, busy: m.units[unit].busy, invocation: m.units[unit].invocation}
 			}
 			return err
 		})
@@ -46,7 +48,15 @@ func (m *testManager) action(verb string, units ...string) error {
 	}
 	for _, unit := range units {
 		st := m.units[unit]
-		st.active = verb != "stop"
+		if verb == "stop" {
+			st.active = false
+			st.busy = false
+		} else {
+			m.seq++
+			st.active = true
+			st.busy = false
+			st.invocation = "inv-" + strconv.Itoa(m.seq)
+		}
 		m.units[unit] = st
 	}
 	return nil
@@ -147,6 +157,7 @@ func TestGroupRetryDriftAndPrune(t *testing.T) {
 	}
 	s.m.fail = ""
 	s.sync("daemon-reload", "restart a.service", "restart b.service")
+	s.sync()
 
 	dest := filepath.Join(s.e.owned, "stack/etc/conf")
 	write(t, dest, "X")
@@ -299,6 +310,7 @@ func TestDriftRestartFailureRetried(t *testing.T) {
 	write(t, filepath.Join(root, "alpha/data"), "1")
 	s.commit()
 	s.sync("daemon-reload", "start a.service")
+	s.sync()
 	write(t, filepath.Join(s.e.owned, "alpha/data"), "drift")
 	s.m.fail = "restart a.service"
 	s.m.actions = nil
@@ -319,6 +331,7 @@ func TestUnreachableLastSuccessSelfHeals(t *testing.T) {
 	write(t, filepath.Join(root, "beta/data"), "1")
 	s.commit()
 	s.sync("daemon-reload", "start a.service", "start b.service")
+	s.sync()
 	write(t, filepath.Join(root, "alpha/data"), "2")
 	s.commit()
 	ref := filepath.Join(s.e.state, "repo.git", "refs", "tendpup", "last-success")
@@ -331,6 +344,7 @@ func TestUnreachableLastSuccessSelfHeals(t *testing.T) {
 	var log strings.Builder
 	s.e.log = &log
 	s.sync("daemon-reload", "restart a.service", "restart b.service")
+	s.sync()
 	if !strings.Contains(log.String(), "unreachable") {
 		t.Fatalf("missing unreachable warning: %q", log.String())
 	}
@@ -354,6 +368,7 @@ func TestUnreachableGroupStateRedeploysGroup(t *testing.T) {
 	write(t, filepath.Join(root, "beta/data"), "1")
 	s.commit()
 	s.sync("daemon-reload", "start a.service", "start b.service")
+	s.sync()
 	statePath := filepath.Join(s.e.state, "groups.json")
 	st, _, err := loadState(statePath)
 	if err != nil {
@@ -381,6 +396,7 @@ func TestMalformedGroupStateSelfHeals(t *testing.T) {
 	write(t, filepath.Join(root, "beta/data"), "1")
 	s.commit()
 	s.sync("daemon-reload", "start a.service", "start b.service")
+	s.sync()
 	statePath := filepath.Join(s.e.state, "groups.json")
 	st, _, err := loadState(statePath)
 	if err != nil {
@@ -427,6 +443,7 @@ func TestChangedRunningGroupRestarts(t *testing.T) {
 	write(t, filepath.Join(root, "app/web.container"), "[Container]\nImage=localhost/test\n")
 	s.commit()
 	s.sync("daemon-reload", "start web.service")
+	s.sync()
 	write(t, filepath.Join(root, "app/web.container"), "[Container]\nImage=localhost/other\n")
 	s.commit()
 	s.sync("daemon-reload", "restart web.service")
@@ -438,6 +455,7 @@ func TestInvalidInstalledStemRemoved(t *testing.T) {
 	write(t, filepath.Join(root, "app/web.container"), "[Container]\nImage=localhost/test\n")
 	s.commit()
 	s.sync("daemon-reload", "start web.service")
+	s.sync()
 	bad := filepath.Join(s.e.owned, "app/bad!.container")
 	write(t, bad, "[Container]\n")
 	s.sync("daemon-reload", "restart web.service")
@@ -445,4 +463,192 @@ func TestInvalidInstalledStemRemoved(t *testing.T) {
 		t.Fatalf("invalid installed stem not removed: %v", err)
 	}
 	s.sync()
+}
+
+func TestPendingLifecycle(t *testing.T) {
+	s := setup(t)
+	write(t, filepath.Join(s.c.Repo, "bundles/app/web.container"), "[Container]\nImage=localhost/test\n")
+	s.commit()
+	r := git.Repo(filepath.Join(s.e.state, "repo.git"))
+	if last, err := r.LastSuccess(); err != nil || last != "" {
+		t.Fatalf("initial last-success = %q %v", last, err)
+	}
+
+	s.sync("daemon-reload", "start web.service")
+	if last, err := r.LastSuccess(); err != nil || last != "" {
+		t.Fatalf("pending tick advanced last-success: %q %v", last, err)
+	}
+	statePath := filepath.Join(s.e.state, "groups.json")
+	st, _, err := loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg, ok := st.Pending["app"]
+	if !ok || pg.Tree == "" || len(pg.Invocation) != 1 || pg.Invocation["web.service"] != "" {
+		t.Fatalf("pending after tick1 = %+v", st.Pending)
+	}
+
+	// Simulate systemd activating (for example an image pull in progress).
+	unit := s.m.units["web.service"]
+	unit.busy = true
+	s.m.units["web.service"] = unit
+	s.sync()
+	if last, err := r.LastSuccess(); err != nil || last != "" {
+		t.Fatalf("busy tick advanced last-success: %q %v", last, err)
+	}
+	st, _, err = loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Pending["app"]; !ok {
+		t.Fatalf("pending lost while busy: %+v", st.Pending)
+	}
+
+	// Activation completes with a new invocation.
+	unit = s.m.units["web.service"]
+	unit.busy = false
+	s.m.units["web.service"] = unit
+	s.sync()
+	head, err := exec.Command("git", "-C", s.c.Repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last, err := r.LastSuccess(); err != nil || last != strings.TrimSpace(string(head)) {
+		t.Fatalf("last-success not advanced after completion: %q %v", last, err)
+	}
+	st, _, err = loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Pending) != 0 || st.Groups["app"] == "" {
+		t.Fatalf("state after completion: %+v", st)
+	}
+}
+
+func TestPendingFailedRequeue(t *testing.T) {
+	s := setup(t)
+	write(t, filepath.Join(s.c.Repo, "bundles/app/web.container"), "[Container]\nImage=localhost/test\n")
+	s.commit()
+	r := git.Repo(filepath.Join(s.e.state, "repo.git"))
+	s.sync("daemon-reload", "start web.service")
+
+	// Simulate the unit failing during its start job.
+	unit := s.m.units["web.service"]
+	unit.active = false
+	unit.busy = false
+	s.m.units["web.service"] = unit
+	s.sync("start web.service")
+	if last, err := r.LastSuccess(); err != nil || last != "" {
+		t.Fatalf("requeue tick advanced last-success: %q %v", last, err)
+	}
+	statePath := filepath.Join(s.e.state, "groups.json")
+	st, _, err := loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Pending["app"]; !ok {
+		t.Fatalf("pending lost after requeue: %+v", st.Pending)
+	}
+
+	s.sync()
+	head, err := exec.Command("git", "-C", s.c.Repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last, err := r.LastSuccess(); err != nil || last != strings.TrimSpace(string(head)) {
+		t.Fatalf("last-success not advanced after completion: %q %v", last, err)
+	}
+}
+
+func TestPendingActiveSameInvocationRequeue(t *testing.T) {
+	s := setup(t)
+	write(t, filepath.Join(s.c.Repo, "bundles/app/web.container"), "[Container]\nImage=localhost/test\n")
+	s.commit()
+	r := git.Repo(filepath.Join(s.e.state, "repo.git"))
+	s.sync("daemon-reload", "start web.service")
+
+	// Simulate the unit active again with the baseline invocation (for example
+	// a manual restart that reuses the recorded token). The pending tick must
+	// enqueue a restart and stay pending without advancing last-success.
+	unit := s.m.units["web.service"]
+	unit.active = true
+	unit.busy = false
+	unit.invocation = ""
+	s.m.units["web.service"] = unit
+	s.sync("restart web.service")
+	if last, err := r.LastSuccess(); err != nil || last != "" {
+		t.Fatalf("active-same-invocation tick advanced last-success: %q %v", last, err)
+	}
+	statePath := filepath.Join(s.e.state, "groups.json")
+	st, _, err := loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.Pending["app"]; !ok {
+		t.Fatalf("pending lost after restart requeue: %+v", st.Pending)
+	}
+}
+
+func TestEnqueueFailurePreservesRetry(t *testing.T) {
+	s := setup(t)
+	root := filepath.Join(s.c.Repo, "bundles")
+	write(t, filepath.Join(root, "app/a.container"), "[Container]\nImage=localhost/test\n")
+	write(t, filepath.Join(root, "app/b.container"), "[Container]\nImage=localhost/test\n")
+	s.commit()
+	r := git.Repo(filepath.Join(s.e.state, "repo.git"))
+
+	s.m.fail = "start b.service"
+	s.m.actions = nil
+	if err := s.e.sync(s.c); err == nil || !strings.Contains(err.Error(), "injected systemd failure") {
+		t.Fatalf("sync error = %v, want injected failure", err)
+	}
+	if want := []string{"daemon-reload", "start a.service", "start b.service"}; !slices.Equal(s.m.actions, want) {
+		t.Fatalf("actions after failed enqueue = %q, want %q", s.m.actions, want)
+	}
+	statePath := filepath.Join(s.e.state, "groups.json")
+	st, _, err := loadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Pending) != 0 {
+		t.Fatalf("pending not removed after enqueue failure: %+v", st.Pending)
+	}
+	if last, err := r.LastSuccess(); err != nil || last != "" {
+		t.Fatalf("failed enqueue advanced last-success: %q %v", last, err)
+	}
+
+	s.m.fail = ""
+	s.sync("daemon-reload", "restart a.service", "start b.service")
+	s.sync()
+	head, err := exec.Command("git", "-C", s.c.Repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last, err := r.LastSuccess(); err != nil || last != strings.TrimSpace(string(head)) {
+		t.Fatalf("last-success not advanced after retry: %q %v", last, err)
+	}
+}
+
+func TestLoadStateWithoutPending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "groups.json")
+	tree := strings.Repeat("a", 40)
+	write(t, path, `{"groups":{"app":"`+tree+`"}}`+"\n")
+	st, exists, err := loadState(path)
+	if err != nil || !exists {
+		t.Fatalf("loadState = %+v %v %v", st, exists, err)
+	}
+	if st.Pending == nil || len(st.Pending) != 0 {
+		t.Fatalf("pending = %#v, want initialized empty map", st.Pending)
+	}
+	if st.Groups["app"] != tree {
+		t.Fatalf("groups = %v", st.Groups)
+	}
+	st.Pending = nil
+	if err := saveState(path, st); err != nil {
+		t.Fatal(err)
+	}
+	st, _, err = loadState(path)
+	if err != nil || st.Pending == nil {
+		t.Fatalf("load after nil-safe save = %+v %v", st, err)
+	}
 }

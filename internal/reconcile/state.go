@@ -11,16 +11,22 @@ import (
 	"tendpup/internal/git"
 )
 
+type pendingGroup struct {
+	Tree       string            `json:"tree"`
+	Invocation map[string]string `json:"invocation"`
+}
+
 type state struct {
-	Groups      map[string]string `json:"groups,omitempty"`
-	InvalidLast string            `json:"invalid_last,omitempty"`
+	Groups      map[string]string       `json:"groups,omitempty"`
+	Pending     map[string]pendingGroup `json:"pending,omitempty"`
+	InvalidLast string                  `json:"invalid_last,omitempty"`
 	malformed   map[string]string
 }
 
 func loadState(path string) (state, bool, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return state{Groups: map[string]string{}}, false, nil
+		return state{Groups: map[string]string{}, Pending: map[string]pendingGroup{}}, false, nil
 	}
 	if err != nil {
 		return state{}, false, err
@@ -31,6 +37,9 @@ func loadState(path string) (state, bool, error) {
 	}
 	if st.Groups == nil {
 		st.Groups = map[string]string{}
+	}
+	if st.Pending == nil {
+		st.Pending = map[string]pendingGroup{}
 	}
 	for group, id := range st.Groups {
 		if !git.ValidObjectID(id) {
@@ -47,6 +56,9 @@ func loadState(path string) (state, bool, error) {
 func saveState(path string, st state) error {
 	if st.Groups == nil {
 		st.Groups = map[string]string{}
+	}
+	if st.Pending == nil {
+		st.Pending = map[string]pendingGroup{}
 	}
 	data, err := json.Marshal(st)
 	if err != nil {

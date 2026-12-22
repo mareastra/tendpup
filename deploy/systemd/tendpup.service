@@ -6,9 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-TimeoutStartSec=1500s
-# Budget: fetch 60 + reload 60 + stop 120 + restart 1020 = 1260s single-unit worst
-# case; per-unit inspect/local git slack is absorbed by the remaining 240s, while
-# a multi-unit worst-case of pulls can still hit this ceiling and self-heal on
-# the next timer.
+TimeoutStartSec=300s
+# Budget: fetch 60 + reload 30 + stop 100 + enqueue 30 = 220s single-unit worst
+# case; per-unit inspect/local git slack fits in the remaining 80s. Multi-unit or
+# multi-stop syncs can exceed 300s and be killed mid-sync, but self-heal on the
+# next tick (state is saved before stops/enqueues).
 ExecStart=%h/.local/bin/tendpup sync

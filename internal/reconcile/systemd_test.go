@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,25 +54,43 @@ func TestSystemdInspect(t *testing.T) {
 			name:   "loaded generator activating",
 			output: "LoadState=loaded\nActiveState=activating\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
 			exit:   "0",
-			want:   status{source: source, active: true},
+			want:   status{source: source, active: true, busy: true},
 		},
 		{
 			name:   "loaded generator reloading",
 			output: "LoadState=loaded\nActiveState=reloading\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
 			exit:   "0",
-			want:   status{source: source, active: true},
+			want:   status{source: source, active: true, busy: true},
 		},
 		{
 			name:   "loaded generator deactivating",
 			output: "LoadState=loaded\nActiveState=deactivating\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
 			exit:   "0",
-			want:   status{source: source, active: true},
+			want:   status{source: source, active: true, busy: true},
 		},
 		{
 			name:   "loaded generator failed",
 			output: "LoadState=loaded\nActiveState=failed\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\n",
 			exit:   "0",
 			want:   status{source: source, active: false},
+		},
+		{
+			name:   "loaded generator invocation id",
+			output: "LoadState=loaded\nActiveState=active\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\nInvocationID=abc123\nActiveEnterTimestampMonotonic=999\n",
+			exit:   "0",
+			want:   status{source: source, active: true, invocation: "abc123"},
+		},
+		{
+			name:   "loaded generator timestamp fallback",
+			output: "LoadState=loaded\nActiveState=active\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\nInvocationID=\nActiveEnterTimestampMonotonic=456789\n",
+			exit:   "0",
+			want:   status{source: source, active: true, invocation: "456789"},
+		},
+		{
+			name:   "loaded generator activating invocation",
+			output: "LoadState=loaded\nActiveState=activating\nSourcePath=" + source + "\nFragmentPath=/run/user/1000/systemd/generator/web.service\nInvocationID=busyinv\nActiveEnterTimestampMonotonic=111\n",
+			exit:   "0",
+			want:   status{source: source, active: true, busy: true, invocation: "busyinv"},
 		},
 		{
 			name:    "loaded native conflict",
@@ -248,8 +267,22 @@ func TestSystemdTimeout(t *testing.T) {
 }
 
 func TestActionTimeoutPerVerb(t *testing.T) {
-	if startTimeout < 900*time.Second || restartTimeout < 900*time.Second || daemonReloadTimeout < 60*time.Second || stopTimeout < 120*time.Second {
-		t.Fatalf("unexpected default timeouts: start=%s restart=%s daemon-reload=%s stop=%s", startTimeout, restartTimeout, daemonReloadTimeout, stopTimeout)
+	if queryTimeout != 15*time.Second || daemonReloadTimeout != 30*time.Second || stopTimeout != 100*time.Second || startTimeout != 30*time.Second || restartTimeout != 30*time.Second {
+		t.Fatalf("unexpected default timeouts: query=%s daemon-reload=%s stop=%s start=%s restart=%s", queryTimeout, daemonReloadTimeout, stopTimeout, startTimeout, restartTimeout)
+	}
+	for name, d := range map[string]time.Duration{
+		"query": queryTimeout, "daemon-reload": daemonReloadTimeout, "stop": stopTimeout, "start": startTimeout, "restart": restartTimeout,
+	} {
+		if d <= 0 || d > 300*time.Second {
+			t.Fatalf("%s timeout = %s, want (0, 300s]", name, d)
+		}
+	}
+	for verb, want := range map[string]time.Duration{
+		"start": startTimeout, "restart": restartTimeout, "stop": stopTimeout, "daemon-reload": daemonReloadTimeout,
+	} {
+		if got := actionTimeout(verb); got != want {
+			t.Fatalf("actionTimeout(%q) = %s, want %s", verb, got, want)
+		}
 	}
 	if actionTimeout("unknown") != queryTimeout {
 		t.Fatalf("unknown verb timeout = %s, want queryTimeout %s", actionTimeout("unknown"), queryTimeout)
@@ -288,5 +321,42 @@ func TestActionTimeoutPerVerb(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("inspect timeout took %s", elapsed)
+	}
+}
+
+func TestActionNoBlockArgv(t *testing.T) {
+	bin := t.TempDir()
+	script := filepath.Join(bin, "systemctl")
+	write(t, script, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SYSTEMCTL_ARGV\"\n")
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	argvFile := filepath.Join(t.TempDir(), "argv")
+	t.Setenv("SYSTEMCTL_ARGV", argvFile)
+
+	for _, tc := range []struct {
+		name, verb string
+		units      []string
+		want       []string
+	}{
+		{"start", "start", []string{"web.service"}, []string{"--user", "--no-block", "start", "--", "web.service"}},
+		{"restart", "restart", []string{"a.service", "b.service"}, []string{"--user", "--no-block", "restart", "--", "a.service", "b.service"}},
+		{"stop", "stop", []string{"web.service"}, []string{"--user", "stop", "--", "web.service"}},
+		{"daemon-reload", "daemon-reload", nil, []string{"--user", "daemon-reload", "--"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := (systemd{}).action(tc.verb, tc.units...); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(argvFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("argv = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

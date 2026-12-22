@@ -99,7 +99,9 @@ Changing `app/config/app.env` restarts both `web.service` and `worker.service`, 
 
 ## Operate and recover
 
-A sync fetches the default branch and validates the layout before changing services. It stops removed containers, mirrors group files, reloads systemd when needed and starts desired containers that are stopped. It also repairs local file drift. Only a successful sync advances the recorded commit; a concurrent sync fails rather than queuing. A large image pull can keep a sync running for several minutes: service-launched syncs are bounded by `tendpup.service` `TimeoutStartSec`, while manual `tendpup sync` runs are bounded by per-action timeouts.
+A sync fetches the default branch and validates the layout before changing services. It stops removed containers (blocking for up to 100s), mirrors group files, reloads systemd when needed and starts or restarts desired containers. Start and restart requests are submitted with `systemctl --user --no-block`: before enqueueing, minimal pending state (group tree and per-unit invocation baselines) is persisted in `groups.json`, and the sync exits 0 pending without advancing the recorded commit. Later ticks check each pending unit: busy/activating units are left alone, failed or inactive units are requeued, and a new invocation confirms completion; once all pending groups finish, the recorded commit advances. Enqueue errors still fail the sync and drop the pending group so the next tick retries the whole group. The sync also repairs local file drift. A concurrent sync fails rather than queuing.
+
+**Pending starts and image pulls.** Downtime during a pull includes stopping the old unit first. Quadlet `TimeoutStartSec=270` cancels a stuck pull before Podman's external 300s pull cap; cached layers resume on the next tick via pending requeue. A single layer that takes longer than 270s cannot finish automatically: pre-seed it manually with `podman pull <image>`.
 
 **A failed fetch or missing root is not a request to delete workloads.** To make an intentional change:
 

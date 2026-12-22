@@ -145,6 +145,20 @@ func (e engine) sync(cfg config.Config) error {
 			delete(applied, group)
 		}
 	}
+	for group, pg := range st.Pending {
+		tree, ok := want.groups[group]
+		if !ok || pg.Tree != tree || len(pg.Invocation) == 0 {
+			delete(st.Pending, group)
+			continue
+		}
+		for unit := range pg.Invocation {
+			path, ok := want.units[unit]
+			if !ok || groupOf(path) != group {
+				delete(st.Pending, group)
+				break
+			}
+		}
+	}
 	p, err := compare(e.owned, want, previous, applied)
 	if err != nil {
 		return err
@@ -160,7 +174,12 @@ func (e engine) sync(cfg config.Config) error {
 		return err
 	}
 	live := make(map[string]status, len(all))
-	reload := len(p.changed) != 0
+	reload := len(p.remove) != 0 || len(p.install) != 0
+	for group := range p.changed {
+		if _, pending := st.Pending[group]; !pending {
+			reload = true
+		}
+	}
 	for _, unit := range keys(all) {
 		// Reserve tendpup.service.
 		if unit == "tendpup.service" {
@@ -224,24 +243,98 @@ func (e engine) sync(cfg config.Config) error {
 			delete(applied, group)
 		}
 	}
-	groupUnits := map[string]int{}
-	for _, path := range want.units {
-		groupUnits[groupOf(path)]++
-	}
-	for _, unit := range keys(want.units) {
-		group := groupOf(want.units[unit])
-		verb := "start"
-		if live[unit].active {
-			if !p.changed[group] {
-				markGroupDone(groupUnits, applied, want.groups, group)
+	groupOrder, groupUnits := wantGroupUnits(want)
+	for _, group := range groupOrder {
+		units := groupUnits[group]
+		tree := want.groups[group]
+		if pg, ok := st.Pending[group]; ok {
+			for _, unit := range keys(pg.Invocation) {
+				liveUnit := live[unit]
+				if liveUnit.busy {
+					continue
+				}
+				baseline := pg.Invocation[unit]
+				switch {
+				case liveUnit.active && liveUnit.invocation != "" && liveUnit.invocation != baseline:
+					delete(pg.Invocation, unit)
+				case liveUnit.active:
+					// systemd coalesces one queued job per unit; a queued-but-not-yet-busy
+					// restart may be re-enqueued by a manual tick, worst case one spurious
+					// restart after success is recorded (accepted KISS tradeoff).
+					if err := e.enqueue("restart", unit, group, statePath, st); err != nil {
+						return err
+					}
+				default:
+					if err := e.enqueue("start", unit, group, statePath, st); err != nil {
+						return err
+					}
+				}
+			}
+			if len(pg.Invocation) == 0 {
+				applied[group] = tree
+				delete(st.Pending, group)
+			}
+			continue
+		}
+		if p.changed[group] {
+			pg := pendingGroup{Tree: tree, Invocation: map[string]string{}}
+			busy := false
+			for _, unit := range units {
+				pg.Invocation[unit] = live[unit].invocation
+				if live[unit].busy {
+					busy = true
+				}
+			}
+			st.Pending[group] = pg
+			if err := saveState(statePath, st); err != nil {
+				return err
+			}
+			if busy {
+				fmt.Fprintf(e.log, "pending %q busy\n", group)
 				continue
 			}
-			verb = "restart"
+			for _, unit := range units {
+				verb := "start"
+				if live[unit].active {
+					verb = "restart"
+				}
+				if err := e.enqueue(verb, unit, group, statePath, st); err != nil {
+					return err
+				}
+			}
+			continue
 		}
-		if err := e.actionOrSave(verb, unit, statePath, st); err != nil {
+		// An unchanged group can still have stopped units (crash, manual stop,
+		// or an external start). Record pending only for inactive units; busy
+		// units are skipped without a record, so a later tick starts them if
+		// they end up inactive.
+		pending := pendingGroup{Tree: tree, Invocation: map[string]string{}}
+		for _, unit := range units {
+			if live[unit].busy || live[unit].active {
+				continue
+			}
+			pending.Invocation[unit] = live[unit].invocation
+		}
+		if len(pending.Invocation) == 0 {
+			continue
+		}
+		st.Pending[group] = pending
+		if err := saveState(statePath, st); err != nil {
 			return err
 		}
-		markGroupDone(groupUnits, applied, want.groups, group)
+		for _, unit := range keys(pending.Invocation) {
+			if err := e.enqueue("start", unit, group, statePath, st); err != nil {
+				return err
+			}
+		}
+	}
+	if len(st.Pending) > 0 {
+		st.InvalidLast = ""
+		if err := saveState(statePath, st); err != nil {
+			return err
+		}
+		fmt.Fprintf(e.log, "sync pending commit=%.12s pending=%d\n", commit, len(st.Pending))
+		return nil
 	}
 	if commit != last {
 		if err := repo.RecordSuccess(commit); err != nil {
@@ -273,11 +366,28 @@ func (e engine) actionOrSave(verb, unit, statePath string, st state) error {
 	return err
 }
 
-func markGroupDone(groupUnits map[string]int, applied, wantGroups map[string]string, group string) {
-	groupUnits[group]--
-	if groupUnits[group] == 0 {
-		applied[group] = wantGroups[group]
+func (e engine) enqueue(verb, unit, group, statePath string, st state) error {
+	if err := e.action(verb, unit); err != nil {
+		delete(st.Pending, group)
+		if serr := saveState(statePath, st); serr != nil {
+			return fmt.Errorf("%w (also saving state: %v)", err, serr)
+		}
+		return err
 	}
+	return nil
+}
+
+func wantGroupUnits(want *snapshot) ([]string, map[string][]string) {
+	order := make([]string, 0, len(want.groups))
+	units := map[string][]string{}
+	for _, unit := range keys(want.units) {
+		group := groupOf(want.units[unit])
+		if _, ok := units[group]; !ok {
+			order = append(order, group)
+		}
+		units[group] = append(units[group], unit)
+	}
+	return order, units
 }
 
 func warnUnreachableState(w io.Writer, group, tree string) {
