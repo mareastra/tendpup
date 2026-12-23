@@ -119,7 +119,14 @@ bootstrap() {
             exit 1
         fi
     done
-    if TENDPUP_BOOTSTRAPPED=1 sh "$extracted/install.sh"; then
+    # The outer shell exits after the re-exec below without reading the rest
+    # of a piped script; drain stdin until the producer closes it (curl/wget
+    # close stdin after the body) so it does not hit EPIPE / "Failed writing
+    # body" after a successful install.
+    if [ -p /dev/stdin ]; then
+        cat >/dev/null 2>&1 || true
+    fi
+    if TENDPUP_BOOTSTRAPPED=1 sh "$extracted/install.sh" </dev/null; then
         status=0
     else
         status=$?

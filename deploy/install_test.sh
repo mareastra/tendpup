@@ -30,6 +30,7 @@
 #   T. Local install via `sh install.sh`            -> installs without downloading.
 #   U. `sh ./install.sh` in empty dir               -> bootstraps pinned release.
 #   V. Units present without binary                 -> treated as fresh, timer untouched, units replaced, Next steps printed.
+#   Y. Piped bootstrap with slow/small-pipe producer -> producer exits 0, install succeeds.
 # Exit non-zero on the first failed assertion. One temp root holds a
 # per-scenario subdir; an EXIT trap removes it (set
 # TENDPUP_INSTALL_TEST_KEEP=1 to preserve it for inspection).
@@ -108,6 +109,36 @@ prepare_bootstrap() {
 
 run_bootstrap() {
     (cd "$WORK/cwd" && sh -s -- "$@" < "$WORK/bootstrap/install.sh")
+}
+
+run_bootstrap_piped() {
+    # $1 = script path; streams it through a 4 KiB throttled pipe into `sh`,
+    # mimicking curl feeding a slow pipe. Sets PIPED_PRODUCER_STATUS and
+    # PIPED_SH_STATUS. Producer exits 77 when F_SETPIPE_SZ is unsupported.
+    pushd "$WORK/cwd" >/dev/null || return 1
+    python3 - "$1" 2>"$WORK/producer.err" <<'PY' | sh >"$WORK/out" 2>"$WORK/err"
+import fcntl, os, sys, time
+# F_SETPIPE_SZ = 1031; shrink the pipe so the tail cannot be buffered.
+try:
+    fcntl.fcntl(1, 1031, 4096)
+except (AttributeError, OSError) as exc:
+    print(f"F_SETPIPE_SZ_UNSUPPORTED {exc}", file=sys.stderr)
+    sys.exit(77)
+data = open(sys.argv[1], "rb").read()
+try:
+    for i in range(0, len(data), 64):
+        os.write(1, data[i:i + 64])
+        # Slow enough that the pre-fix shell exits with unread tail still
+        # queued, so the producer reliably observes EPIPE even on slow CI.
+        time.sleep(0.010)
+except BrokenPipeError:
+    print("PRODUCER_EPIPE", file=sys.stderr)
+    sys.exit(23)
+PY
+    local st=("${PIPESTATUS[@]}")
+    PIPED_PRODUCER_STATUS="${st[0]}"
+    PIPED_SH_STATUS="${st[1]}"
+    popd >/dev/null
 }
 
 build_release() {
@@ -584,6 +615,26 @@ scenario_W() {
     PASS=$((PASS+1))
 }
 
+scenario_Y() {
+    setup inactive
+    prepare_bootstrap
+    build_release "$DEFAULT_VERSION" amd64
+    run_bootstrap_piped "$WORK/bootstrap/install.sh"
+    if [ "$PIPED_PRODUCER_STATUS" = "77" ]; then
+        echo "SKIP Y: F_SETPIPE_SZ unsupported"
+        return 0
+    fi
+    [ "$PIPED_PRODUCER_STATUS" = "0" ] || fail "Y: producer failed with status $PIPED_PRODUCER_STATUS ($(cat "$WORK/producer.err"))"
+    [ "$PIPED_SH_STATUS" = "0" ] || fail "Y: piped bootstrap exit $PIPED_SH_STATUS != 0 ($(cat "$WORK/err"))"
+    assert_contains "$CURL_LOG" "https://github.com/mareastra/tendpup/releases/download/$DEFAULT_VERSION/tendpup-$DEFAULT_VERSION-linux-amd64.tar.gz" "Y: piped bootstrap downloads pinned release"
+    OUT="$(cat "$WORK/out")"
+    printf '%s' "$OUT" | grep -q "tendpup installed" || fail "Y: installed message missing (output: $OUT)"
+    assert_contains "$BIN_DIR/tendpup" "tendpup new" "Y: new binary installed"
+    assert_contains "$LOG" "daemon-reload" "Y: daemon-reload ran"
+    [ -z "$(ls -A "$WORK/tmp")" ] || fail "Y: bootstrap temp dir not cleaned"
+    PASS=$((PASS+1))
+}
+
 scenario_X() {
     for spec in activating:timer activating:service reloading:service deactivating:timer; do
         state="${spec%%:*}"
@@ -713,6 +764,7 @@ SCENARIOS=(
     "V|units present without binary treated as fresh|scenario_V"
     "W|update with activating timer treats it as active and restarts|scenario_W"
     "X|running states with stop failure refuse preserving files|scenario_X"
+    "Y|piped bootstrap drain lets slow producer finish|scenario_Y"
     "HOME|invalid HOME refused before any mutation|scenario_HOME_INVALID"
     "UNAME|non-Linux uname refused before staging/bootstrap|scenario_UNAME_NOT_LINUX"
     "CPFAIL|rollback cp failure preserves destination and cleans tmp|scenario_ROLLBACK_CP_FAIL"
