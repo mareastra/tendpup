@@ -138,7 +138,7 @@ PY
     local st=("${PIPESTATUS[@]}")
     PIPED_PRODUCER_STATUS="${st[0]}"
     PIPED_SH_STATUS="${st[1]}"
-    popd >/dev/null
+    popd >/dev/null || return 1
 }
 
 build_release() {
