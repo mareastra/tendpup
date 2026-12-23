@@ -60,9 +60,8 @@ Changing `app/config/app.env` restarts `web.service` and `worker.service`; runni
 
 ## Operate and recover
 
-- **Sync pipeline:** fetch default branch → validate layout → pull images for changed `.container` files → stop removed containers (100s timeout) → mirror files (repairs local drift) → reload systemd if needed → enqueue starts/restarts (`systemctl --user --no-block`). Concurrent syncs fail rather than queue.
-- **Async pulls:** transient user units (`tendpup-pull-<key>.service`, 15m cap) write completion markers under `~/.local/state/tendpup/pulls/<commit>/` (old commits pruned later). While pulls run, existing units stay untouched and sync exits 0 without advancing the recorded commit.
-- **Pending starts:** tracked in `groups.json`; sync exits 0 without advancing the commit until every pending unit starts a new invocation. Later ticks leave activating units alone and requeue failed/inactive ones; enqueue errors fail the sync and retry the whole group next tick.
+- **Sync pipeline:** fetch default branch → validate layout → stop removed containers (100s timeout) → mirror files (repairs local drift) → reload systemd if needed → enqueue starts/restarts (`systemctl --user --no-block`). Concurrent syncs fail rather than queue.
+- **Pending starts:** tracked in `groups.json`; cold image pulls happen during `--no-block` starts/restarts without holding `sync.lock`, and sync exits 0 without advancing the commit until every pending unit starts a new invocation. Later ticks leave activating units alone and requeue failed/inactive ones; enqueue errors fail the sync and retry the whole group next tick.
 - **Failed fetch / missing root:** never deletes workloads.
 
 | Task | Action |

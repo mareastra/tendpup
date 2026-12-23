@@ -25,7 +25,6 @@ type snapshot struct {
 	files  map[string]file   // relative path -> directory or regular file
 	groups map[string]string // group -> Git tree ID
 	units  map[string]string // service -> relative .container path
-	images map[string]string // relative .container path -> Image= value
 }
 
 func groupOf(path string) string {
@@ -77,12 +76,7 @@ func isDropinDir(name string) bool {
 }
 
 func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
-	s := &snapshot{
-		files:  map[string]file{},
-		groups: map[string]string{},
-		units:  map[string]string{},
-		images: map[string]string{},
-	}
+	s := &snapshot{map[string]file{}, map[string]string{}, map[string]string{}}
 	hasContainer := map[string]bool{}
 	for _, e := range entries {
 		name := e.Path
@@ -138,13 +132,6 @@ func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
 			if err := checkContainer(data, name); err != nil {
 				return nil, err
 			}
-			cfg, err := parseContainer(data)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", name, err)
-			}
-			if cfg.image != "" && !cfg.pullNever {
-				s.images[name] = cfg.image
-			}
 		}
 		s.files[name] = file{mode: mode, data: data}
 	}
@@ -154,63 +141,6 @@ func load(repo git.Repo, entries []git.Entry) (*snapshot, error) {
 		}
 	}
 	return s, nil
-}
-
-type containerConfig struct {
-	image     string
-	pullNever bool
-}
-
-func parseContainer(data []byte) (containerConfig, error) {
-	var cfg containerConfig
-	section := ""
-	for _, line := range logicalLines(data) {
-		line = strings.TrimSpace(line)
-		if line == "" || line[0] == '#' || line[0] == ';' {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
-			continue
-		}
-		if section != "container" {
-			continue
-		}
-		key, raw, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch strings.ToLower(scalar(key)) {
-		case "image":
-			value := scalar(raw)
-			if value == "" {
-				return containerConfig{}, errors.New("empty Image= value")
-			}
-			cfg.image = value
-		case "pull":
-			cfg.pullNever = strings.EqualFold(scalar(raw), "never")
-		}
-	}
-	return cfg, nil
-}
-
-func groupImages(want *snapshot, group string) []string {
-	seen := map[string]bool{}
-	for path, image := range want.images {
-		if image != "" && groupOf(path) == group {
-			seen[image] = true
-		}
-	}
-	return keys(seen)
-}
-
-func groupHasContainerInstall(p *plan, group string) bool {
-	for _, name := range p.install {
-		if groupOf(name) == group && filepath.Dir(name) == group && filepath.Ext(name) == ".container" {
-			return true
-		}
-	}
-	return false
 }
 
 func keys[V any](m map[string]V) []string {

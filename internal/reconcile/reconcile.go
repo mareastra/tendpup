@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
@@ -17,13 +16,11 @@ import (
 )
 
 type engine struct {
-	state     string
-	owned     string
-	search    []string
-	manager   manager
-	log       io.Writer
-	pullStart func(image, unit, marker string) error
-	pullState func(unit string) (pullObservation, error)
+	state   string
+	owned   string
+	search  []string
+	manager manager
+	log     io.Writer
 }
 
 func Sync(cfg config.Config, log io.Writer) error {
@@ -33,13 +30,11 @@ func Sync(cfg config.Config, log io.Writer) error {
 	}
 	roots := quadletRoots(home)
 	e := engine{
-		state:     filepath.Join(home, ".local/state/tendpup"),
-		owned:     filepath.Join(roots[0], "tendpup"),
-		search:    roots,
-		manager:   systemd{},
-		log:       log,
-		pullStart: podmanStartPull,
-		pullState: podmanPullState,
+		state:   filepath.Join(home, ".local/state/tendpup"),
+		owned:   filepath.Join(roots[0], "tendpup"),
+		search:  roots,
+		manager: systemd{},
+		log:     log,
 	}
 	return e.sync(cfg)
 }
@@ -179,7 +174,12 @@ func (e engine) sync(cfg config.Config) error {
 		return err
 	}
 	live := make(map[string]status, len(all))
-	reloadGroups := map[string]bool{}
+	reload := len(p.remove) != 0 || len(p.install) != 0
+	for group := range p.changed {
+		if _, pending := st.Pending[group]; !pending {
+			reload = true
+		}
+	}
 	for _, unit := range keys(all) {
 		// Reserve tendpup.service.
 		if unit == "tendpup.service" {
@@ -193,155 +193,17 @@ func (e engine) sync(cfg config.Config) error {
 			return conflictErr(unit, st.source)
 		}
 		if path, ok := want.units[unit]; ok && st.source != filepath.Join(e.owned, path) {
-			reloadGroups[groupOf(path)] = true
+			reload = true
 			p.changed[groupOf(path)] = true
 		}
 		live[unit] = st
 	}
-	pullFailures := map[string]error{}
-	pullWaiting := map[string]bool{}
-	// pullStart and pullState are a both-or-none test seam; Sync sets both.
-	if e.pullStart != nil && e.pullState != nil {
-		if err := prunePullMarkers(e.state, commit); err != nil {
-			fmt.Fprintf(e.log, "warning: prune pull markers: %v\n", err)
-		}
-		obsCache := map[string]pullObservation{}
-		markerDone := map[string]bool{}
-		for _, group := range keys(p.changed) {
-			if _, ok := want.groups[group]; !ok {
-				continue
-			}
-			if _, pending := st.Pending[group]; pending {
-				continue
-			}
-			if !groupHasContainerInstall(p, group) {
-				continue
-			}
-			for _, image := range groupImages(want, group) {
-				key := pullKey(commit, image)
-				unit := pullUnit(key)
-				ready, err := pullMarkerExists(e.state, commit, key)
-				obs := pullObservation{state: pullSucceeded}
-				if err != nil {
-					obs = pullObservation{state: pullFailed, detail: err.Error()}
-					obsCache[key] = obs
-				} else if ready {
-					obsCache[key] = obs
-					markerDone[key] = true
-				} else if cached, ok := obsCache[key]; ok {
-					obs = cached
-				} else {
-					obs, err = e.pullState(unit)
-					if err != nil {
-						obs = pullObservation{state: pullFailed, detail: err.Error()}
-					}
-					obsCache[key] = obs
-				}
-				if obs.state == pullSucceeded && !markerDone[key] {
-					if err := writePullMarker(e.state, commit, key, image); err != nil {
-						obs = pullObservation{state: pullFailed, detail: err.Error()}
-						obsCache[key] = obs
-					} else {
-						markerDone[key] = true
-					}
-				}
-				switch obs.state {
-				case pullMissing:
-					if err := e.pullStart(image, unit, pullMarkerPath(e.state, commit, key)); err != nil {
-						obs = pullObservation{state: pullFailed, detail: err.Error()}
-					} else {
-						obs = pullObservation{state: pullRunning}
-					}
-					obsCache[key] = obs
-				case pullRunning, pullSucceeded, pullFailed:
-				default:
-					obs = pullObservation{state: pullFailed, detail: fmt.Sprintf("unexpected pull state %q", obs.state)}
-					obsCache[key] = obs
-				}
-				switch obs.state {
-				case pullSucceeded:
-				case pullRunning:
-					pullWaiting[group] = true
-					fmt.Fprintf(e.log, "waiting %q: pull %q (%s)\n", group, image, unit)
-				case pullFailed:
-					if _, exists := pullFailures[group]; !exists {
-						pullFailures[group] = fmt.Errorf("pull %q (%s): %s", image, unit, obs.detail)
-					}
-					fmt.Fprintf(e.log, "deferred %q: pull %q (%s): %s\n", group, image, unit, obs.detail)
-				}
-			}
-		}
-	}
-	deferred := map[string]bool{}
-	for group := range pullFailures {
-		deferred[group] = true
-	}
-	for group := range pullWaiting {
-		deferred[group] = true
-	}
-	if len(deferred) != 0 {
-		// A moved unit's old path belongs to a different group than its new
-		// path. Defer that old group too so mirroring does not delete the old
-		// file while the waiting/failed target group cannot install the new one.
-		// Repeat to a fixpoint (bounded by len(p.remove)) so chained moves defer
-		// transitively regardless of map order.
-		removePaths := append([]string(nil), p.remove...)
-		sort.Strings(removePaths)
-		for {
-			added := false
-			for _, path := range removePaths {
-				group := groupOf(path)
-				if deferred[group] {
-					continue
-				}
-				unit := serviceFor(path)
-				if unit == "" {
-					continue
-				}
-				target, ok := want.units[unit]
-				if !ok || !deferred[groupOf(target)] {
-					continue
-				}
-				deferred[group] = true
-				added = true
-			}
-			if !added {
-				break
-			}
-		}
-		p.install = dropDeferredPaths(p.install, deferred)
-		p.remove = dropDeferredPaths(p.remove, deferred)
-	}
-	reload := len(p.remove) != 0 || len(p.install) != 0
-	for group := range p.changed {
-		if _, pending := st.Pending[group]; pending {
-			continue
-		}
-		if deferred[group] {
-			continue
-		}
-		reload = true
-	}
-	// reloadGroups overlaps p.changed for non-pending groups; it still covers
-	// a pending group whose unit source path changed.
-	for group := range reloadGroups {
-		if deferred[group] {
-			continue
-		}
-		reload = true
-	}
 	for _, group := range keys(p.changed) {
-		if deferred[group] {
-			continue
-		}
 		fmt.Fprintf(e.log, "changed %q\n", group)
 	}
 	// A changed group is not recorded as successful again until all of its
 	// units have been started or restarted.
 	for _, group := range keys(p.changed) {
-		if deferred[group] {
-			continue
-		}
 		if _, ok := want.groups[group]; ok {
 			delete(applied, group)
 		}
@@ -351,18 +213,13 @@ func (e engine) sync(cfg config.Config) error {
 	}
 	for _, unit := range keys(all) {
 		if _, keep := want.units[unit]; !keep && live[unit].source != "" {
-			if deferred[ownedGroup(e.owned, live[unit].source)] {
-				continue
-			}
 			if err := e.actionOrSave("stop", unit, statePath, st); err != nil {
 				return err
 			}
 		}
 	}
-	if len(p.remove) != 0 || len(p.install) != 0 {
-		if err := p.mirror(e.owned, want); err != nil {
-			return err
-		}
+	if err := p.mirror(e.owned, want); err != nil {
+		return err
 	}
 	if reload {
 		if err := e.manager.action("daemon-reload"); err != nil {
@@ -371,9 +228,6 @@ func (e engine) sync(cfg config.Config) error {
 		// A generator can skip a malformed Quadlet or resolve a name to a
 		// different file. Never start a service on the name alone.
 		for _, unit := range keys(want.units) {
-			if deferred[groupOf(want.units[unit])] {
-				continue
-			}
 			st, err := e.manager.inspect(unit)
 			if err != nil {
 				return err
@@ -385,18 +239,12 @@ func (e engine) sync(cfg config.Config) error {
 		}
 	}
 	for group := range applied {
-		if deferred[group] {
-			continue
-		}
 		if _, ok := want.groups[group]; !ok {
 			delete(applied, group)
 		}
 	}
 	groupOrder, groupUnits := wantGroupUnits(want)
 	for _, group := range groupOrder {
-		if deferred[group] {
-			continue
-		}
 		units := groupUnits[group]
 		tree := want.groups[group]
 		if pg, ok := st.Pending[group]; ok {
@@ -480,23 +328,10 @@ func (e engine) sync(cfg config.Config) error {
 			}
 		}
 	}
-	if len(pullFailures) != 0 || len(pullWaiting) != 0 || len(st.Pending) > 0 {
+	if len(st.Pending) > 0 {
 		st.InvalidLast = ""
 		if err := saveState(statePath, st); err != nil {
 			return err
-		}
-		if len(pullFailures) != 0 {
-			failedGroups := keys(pullFailures)
-			errs := make([]error, 0, len(failedGroups))
-			for _, group := range failedGroups {
-				errs = append(errs, fmt.Errorf("pull group %q: %w", group, pullFailures[group]))
-			}
-			fmt.Fprintf(e.log, "sync deferred commit=%.12s pull_failed=%d\n", commit, len(failedGroups))
-			return errors.Join(errs...)
-		}
-		if len(pullWaiting) != 0 {
-			fmt.Fprintf(e.log, "sync waiting commit=%.12s waiting=%d\n", commit, len(pullWaiting))
-			return nil
 		}
 		fmt.Fprintf(e.log, "sync pending commit=%.12s pending=%d\n", commit, len(st.Pending))
 		return nil
@@ -513,30 +348,6 @@ func (e engine) sync(cfg config.Config) error {
 	}
 	fmt.Fprintf(e.log, "sync ok commit=%.12s changed=%d\n", commit, len(p.changed))
 	return nil
-}
-
-func dropDeferredPaths(paths []string, deferred map[string]bool) []string {
-	if len(deferred) == 0 {
-		return paths
-	}
-	out := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if !deferred[groupOf(path)] {
-			out = append(out, path)
-		}
-	}
-	return out
-}
-
-func ownedGroup(owned, path string) string {
-	if path == "" {
-		return ""
-	}
-	rel, err := filepath.Rel(owned, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	return groupOf(filepath.ToSlash(rel))
 }
 
 func (e engine) action(verb, unit string) error {
