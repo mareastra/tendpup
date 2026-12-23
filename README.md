@@ -16,9 +16,6 @@ curl -fsSL https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/insta
 
 - Downloads the pinned Linux (`amd64`/`arm64`) release, verifies `SHA256SUMS`, installs binary and user units. Rejects arguments.
 - Fresh install leaves `tendpup.timer` untouched. Upgrades preserve enablement and only restart the timer if it was active.
-- Pin a version: `| TENDPUP_VERSION=vYYYY.MM.DD.NN sh`
-- Inspect first: `curl -fsSLO https://raw.githubusercontent.com/mareastra/tendpup/main/deploy/install.sh && less install.sh && sh ./install.sh`
-- Manual install: download `tendpup-<tag>-linux-{amd64,arm64}.tar.gz` and `SHA256SUMS` from [releases](https://github.com/mareastra/tendpup/releases), verify with `sha256sum -c`, extract, and run `./install.sh`.
 
 ### 2. Configure
 
